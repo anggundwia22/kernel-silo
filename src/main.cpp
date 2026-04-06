@@ -80,9 +80,9 @@ float ACT_Y_MIN        = 0.0f;
 float ACT_Y_MAX        = 30.0f;
 float ACT_SPEED_CM_S   = 1.5f;
 float ACT_MAX_DUR_S    = 20.0f;
-/** Kalibrasi kontrol manual: stroke penuh (cm) dan waktu untuk stroke itu (s) → kecepatan = cm/s */
-float MANUAL_REF_STROKE_CM   = 30.0f;
-float MANUAL_REF_DURATION_S  = 17.4f;
+/** Manual: panjang total PT (cm) & durasi total DT (s) → 1 cm memakan DT/PT detik */
+float PT_TOTAL_CM  = 50.0f;
+float DT_TOTAL_S   = 29.0f;
 float g_y_current      = 0.0f;
 float g_y_target       = 0.0f;
 
@@ -139,8 +139,10 @@ void loadActuatorFromNVS() {
     ACT_Y_MAX      = prefs.getFloat("y_max", 30.0f);
     ACT_SPEED_CM_S = prefs.getFloat("spd", 1.5f);
     ACT_MAX_DUR_S  = prefs.getFloat("dur", 20.0f);
-    MANUAL_REF_STROKE_CM  = prefs.getFloat("man_cm", 30.0f);
-    MANUAL_REF_DURATION_S = prefs.getFloat("man_s", 17.4f);
+    PT_TOTAL_CM = prefs.getFloat("pt_cm", 0.f);
+    if (PT_TOTAL_CM < 1.f) PT_TOTAL_CM = prefs.getFloat("man_cm", 50.0f);
+    DT_TOTAL_S = prefs.getFloat("dt_s", 0.f);
+    if (DT_TOTAL_S < 0.1f) DT_TOTAL_S = prefs.getFloat("man_s", 29.0f);
     g_y_current    = prefs.getFloat("y_cur", 0.0f);
     prefs.end();
 
@@ -153,11 +155,10 @@ void loadActuatorFromNVS() {
     if (ACT_Y_MAX > ACT_STROKE_PHYSICAL_CM) ACT_Y_MAX = ACT_STROKE_PHYSICAL_CM;
     if (ACT_SPEED_CM_S < 0.05f) ACT_SPEED_CM_S = 0.05f;
     if (ACT_MAX_DUR_S < 0.5f) ACT_MAX_DUR_S = 0.5f;
-    if (MANUAL_REF_STROKE_CM < 0.5f) MANUAL_REF_STROKE_CM = 0.5f;
-    if (MANUAL_REF_STROKE_CM > ACT_STROKE_PHYSICAL_CM)
-        MANUAL_REF_STROKE_CM = ACT_STROKE_PHYSICAL_CM;
-    if (MANUAL_REF_DURATION_S < 0.2f) MANUAL_REF_DURATION_S = 0.2f;
-    if (MANUAL_REF_DURATION_S > 600.f) MANUAL_REF_DURATION_S = 600.f;
+    if (PT_TOTAL_CM < 1.f) PT_TOTAL_CM = 1.f;
+    if (PT_TOTAL_CM > ACT_STROKE_PHYSICAL_CM) PT_TOTAL_CM = ACT_STROKE_PHYSICAL_CM;
+    if (DT_TOTAL_S < 0.2f) DT_TOTAL_S = 0.2f;
+    if (DT_TOTAL_S > 600.f) DT_TOTAL_S = 600.f;
     if (g_y_current < ACT_Y_MIN) g_y_current = ACT_Y_MIN;
     if (g_y_current > ACT_Y_MAX) g_y_current = ACT_Y_MAX;
     g_y_target = g_y_current;
@@ -171,8 +172,10 @@ bool saveActuatorSettingsToNVS() {
     prefs.putFloat("y_max", ACT_Y_MAX);
     prefs.putFloat("spd", ACT_SPEED_CM_S);
     prefs.putFloat("dur", ACT_MAX_DUR_S);
-    prefs.putFloat("man_cm", MANUAL_REF_STROKE_CM);
-    prefs.putFloat("man_s", MANUAL_REF_DURATION_S);
+    prefs.putFloat("pt_cm", PT_TOTAL_CM);
+    prefs.putFloat("dt_s", DT_TOTAL_S);
+    prefs.putFloat("man_cm", PT_TOTAL_CM);
+    prefs.putFloat("man_s", DT_TOTAL_S);
     prefs.end();
     Serial.printf("[NVS] Setting aktuator disimpan H:%.2f–%.2f Y:%.1f–%.1f v=%.2fcm/s maxT=%.1fs\n",
                   ACT_H_MIN, ACT_H_MAX, ACT_Y_MIN, ACT_Y_MAX, ACT_SPEED_CM_S, ACT_MAX_DUR_S);
@@ -192,6 +195,7 @@ void saveActuatorPositionToNVS() {
 void clearLog();
 int countLogEntries();
 float manualOpenCloseSpeedCmS();
+bool manualValveOn(float PD);
 bool openValve(float cmRequested);
 bool closeValve(float cmRequested);
 void updateActuatorFromHumidity();
@@ -269,15 +273,56 @@ bool startActuatorMove(int8_t dir, unsigned long durationMs, float newY) {
 bool writeLog(String event);
 
 float manualOpenCloseSpeedCmS() {
-    if (MANUAL_REF_DURATION_S < 0.05f) return 1.0f;
-    return MANUAL_REF_STROKE_CM / MANUAL_REF_DURATION_S;
+    if (DT_TOTAL_S < 0.05f) return 1.0f;
+    return PT_TOTAL_CM / DT_TOTAL_S;
+}
+
+/**
+ * Satu tombol ON: PD = posisi diinginkan (cm).
+ * x = -((Y*k) - (k*PD)) dengan k = DT/PT → tanda x = tanda (PD - Y).
+ * Durasi gerak = |PD - Y| * (DT/PT).
+ */
+bool manualValveOn(float PD) {
+    if (actuatorIsBusy()) return false;
+
+    float y = g_y_current;
+    float PT = PT_TOTAL_CM;
+    float DT = DT_TOTAL_S;
+    if (PT < 1.f) PT = 1.f;
+    if (DT < 0.05f) DT = 0.05f;
+    float k = DT / PT;
+
+    float PDc = PD;
+    if (PDc < ACT_Y_MIN) PDc = ACT_Y_MIN;
+    if (PDc > ACT_Y_MAX) PDc = ACT_Y_MAX;
+
+    float x = -1.f * ((y * k) - (k * PDc));
+    const float eps = 0.05f;
+    if (fabsf(PDc - y) < eps) return false;
+
+    int8_t dir = 0;
+    if (x > 0) dir = 1;
+    else if (x < 0) dir = -1;
+    else return false;
+
+    float delta_cm = PDc - y;
+    float dur_s    = fabsf(delta_cm) * (DT / PT);
+    unsigned long ms = (unsigned long)(dur_s * 1000.f + 0.5f);
+    if (ms < 80) ms = 80;
+
+    g_y_target = PDc;
+    if (!startActuatorMove(dir, ms, PDc)) return false;
+    Serial.printf("[ACT] ON  PD=%.2f cm  Y=%.2f  x=%.4f  dur=%.2fs  %s\n",
+                  PDc, y, x, dur_s, dir > 0 ? "OPEN" : "CLOSE");
+    if (littleFsReady) writeLog("VALVE_ON");
+    return true;
 }
 
 bool openValve(float cmRequested) {
     float maxSpan = ACT_Y_MAX - g_y_current;
     if (maxSpan <= 0.01f) return false;
     float cm = (cmRequested > 0.01f) ? fminf(cmRequested, maxSpan)
-                                     : fminf(MANUAL_REF_STROKE_CM, maxSpan);
+                                     : fminf(PT_TOTAL_CM, maxSpan);
     float spd = manualOpenCloseSpeedCmS();
     if (spd < 0.01f) spd = 0.01f;
     unsigned long ms = (unsigned long)(cm / spd * 1000.f + 0.5f);
@@ -292,7 +337,7 @@ bool closeValve(float cmRequested) {
     float maxSpan = g_y_current - ACT_Y_MIN;
     if (maxSpan <= 0.01f) return false;
     float cm = (cmRequested > 0.01f) ? fminf(cmRequested, maxSpan)
-                                     : fminf(MANUAL_REF_STROKE_CM, maxSpan);
+                                     : fminf(PT_TOTAL_CM, maxSpan);
     float spd = manualOpenCloseSpeedCmS();
     if (spd < 0.01f) spd = 0.01f;
     unsigned long ms = (unsigned long)(cm / spd * 1000.f + 0.5f);
@@ -540,33 +585,23 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
     <!-- Kontrol Manual -->
     <b style="color:#e94560; font-size:13px;">🖐 Kontrol Manual</b>
     <p style="color:#aaa; font-size:11px; margin:4px 0 6px 0;">
-      Override otomatis — durasi relay = panjang gerak ÷ kecepatan kalibrasi (lihat kartu setting di bawah).
+      PT = panjang total, DT = durasi total → <b>1 cm = DT/PT detik</b>. PD = posisi diinginkan (cm).
+      Arah: <b>x = −((Y·DT/PT) − (PD·DT/PT))</b> → x&gt;0 buka, x&lt;0 tutup. Durasi ≈ |PD−Y|·(DT/PT).
     </p>
     <div class="row" style="margin-bottom:6px;">
-      <span class="label">Kalibrasi manual</span>
+      <span class="label">PT / DT / cm per s</span>
       <span class="value" style="color:#aaa; font-size:11px; text-align:right; max-width:62%;" id="man_cal_hint">-</span>
     </div>
     <div class="form-group" style="margin-bottom:8px;">
-      <label>Panjang gerak (cm)</label>
-      <input type="text" inputmode="decimal" id="manual_move_cm" autocomplete="off" class="interval-input" style="font-size:14px;"
+      <label>Panjang diinginkan PD (cm)</label>
+      <input type="text" inputmode="decimal" id="manual_pd_cm" autocomplete="off" class="interval-input" style="font-size:14px;"
         placeholder="contoh: 15"
         oninput="updateManualMoveHint()" onfocus="manualMoveEditing=true" onblur="manualMoveEditing=false">
       <p style="color:#888; font-size:11px; margin-top:6px;">
-        Perkiraan waktu relay: <b id="manual_move_hint">-</b> (dibatasi sisa stroke ke <span id="act_y_max_hint">30</span> cm)
+        Perkiraan: <b id="manual_move_hint">-</b> · target dibatasi <span id="act_y_min_hint">0</span>–<span id="act_y_max_hint">30</span> cm
       </p>
     </div>
-    <div style="display:flex; gap:8px; margin-bottom:8px;">
-      <button type="button" onclick="manualValve('open')"
-        style="flex:1; padding:12px; background:#1a472a; color:#4ecca3;
-               border:none; border-radius:8px; font-size:14px; cursor:pointer;">
-        🟢 Buka
-      </button>
-      <button type="button" onclick="manualValve('close')"
-        style="flex:1; padding:12px; background:#4a1a1a; color:#e94560;
-               border:none; border-radius:8px; font-size:14px; cursor:pointer;">
-        🔴 Tutup
-      </button>
-    </div>
+    <button type="button" class="btn" onclick="manualValveOn()">ON</button>
     <div id="valve_alert" class="alert"></div>
 
     <hr class="divider">
@@ -626,12 +661,12 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
         <input type="text" inputmode="decimal" id="act_max_dur" autocomplete="off" class="interval-input" style="font-size:14px;">
       </div>
       <div class="form-group" style="margin:0;">
-        <label>Manual: stroke referensi (cm)</label>
-        <input type="text" inputmode="decimal" id="man_stroke_full" autocomplete="off" class="interval-input" style="font-size:14px;" title="Mis. 30 cm penuh">
+        <label>PT — panjang total (cm)</label>
+        <input type="text" inputmode="decimal" id="pt_total" autocomplete="off" class="interval-input" style="font-size:14px;" title="Mis. 50">
       </div>
       <div class="form-group" style="margin:0;">
-        <label>Manual: durasi stroke itu (s)</label>
-        <input type="text" inputmode="decimal" id="man_dur_full" autocomplete="off" class="interval-input" style="font-size:14px;" title="Mis. 17,4 s">
+        <label>DT — durasi total (s)</label>
+        <input type="text" inputmode="decimal" id="dt_total" autocomplete="off" class="interval-input" style="font-size:14px;" title="Mis. 29">
       </div>
     </div>
     <button type="button" class="btn" onclick="saveActuatorSettings()">💾 Simpan setting aktuator</button>
@@ -725,6 +760,7 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
   <script>
     let relayIntervalEditing = false;
     let manualMoveEditing = false;
+    let currentActY = 0;
 
     function showLoading(text = 'Memproses...') {
       document.getElementById('loading_text').textContent = text;
@@ -767,11 +803,13 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
       document.getElementById('act_map_hint').textContent =
         d.act_h_min + '–' + d.act_h_max + '% RH → ' + d.act_y_min + '–' + d.act_y_max + ' cm';
       document.getElementById('act_busy_row').style.display = d.act_busy ? 'flex' : 'none';
+      currentActY = parseFloat(d.act_y_cur) || 0;
       document.getElementById('man_cal_hint').textContent =
-        d.man_ref_cm + ' cm / ' + d.man_ref_s + ' s → ' + d.man_speed + ' cm/s';
+        'PT=' + d.pt_cm + ' cm, DT=' + d.dt_s + ' s → ' + d.man_speed + ' cm/s';
+      document.getElementById('act_y_min_hint').textContent = d.act_y_min;
       document.getElementById('act_y_max_hint').textContent = d.act_y_max;
 
-      const actIds = ['act_h_min','act_h_max','act_y_min','act_y_max','act_speed','act_max_dur','man_stroke_full','man_dur_full'];
+      const actIds = ['act_h_min','act_h_max','act_y_min','act_y_max','act_speed','act_max_dur','pt_total','dt_total'];
       const editingAct = document.activeElement && actIds.indexOf(document.activeElement.id) >= 0;
       if (!editingAct) {
         document.getElementById('act_h_min').value = d.act_h_min;
@@ -780,8 +818,8 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
         document.getElementById('act_y_max').value = d.act_y_max;
         document.getElementById('act_speed').value = d.act_speed;
         document.getElementById('act_max_dur').value = d.act_max_dur;
-        document.getElementById('man_stroke_full').value = d.man_ref_cm;
-        document.getElementById('man_dur_full').value = d.man_ref_s;
+        document.getElementById('pt_total').value = d.pt_cm;
+        document.getElementById('dt_total').value = d.dt_s;
       }
       if (!manualMoveEditing) updateManualMoveHint();
 
@@ -905,33 +943,42 @@ function fetchLogInfo() {
     }
 
     function updateManualMoveHint() {
-      const raw = document.getElementById('manual_move_cm').value.trim();
-      const cm = parseFloat(raw.replace(',', '.'));
-      const fullCm = parseFloat(String(document.getElementById('man_stroke_full').value).replace(',', '.'));
-      const fullS = parseFloat(String(document.getElementById('man_dur_full').value).replace(',', '.'));
+      const raw = document.getElementById('manual_pd_cm').value.trim();
+      const pd = parseFloat(raw.replace(',', '.'));
+      const PT = parseFloat(String(document.getElementById('pt_total').value).replace(',', '.'));
+      const DT = parseFloat(String(document.getElementById('dt_total').value).replace(',', '.'));
+      const yMin = parseFloat(String(document.getElementById('act_y_min').value).replace(',', '.'));
+      const yMax = parseFloat(String(document.getElementById('act_y_max').value).replace(',', '.'));
       const el = document.getElementById('manual_move_hint');
-      if (isNaN(cm) || cm <= 0 || isNaN(fullCm) || fullCm <= 0 || isNaN(fullS) || fullS <= 0) {
+      if (isNaN(pd) || isNaN(PT) || PT <= 0 || isNaN(DT) || DT <= 0) {
         el.textContent = '-';
         return;
       }
-      const spd = fullCm / fullS;
-      el.textContent = '~' + (cm / spd).toFixed(2) + ' s';
+      const k = DT / PT;
+      const y = currentActY;
+      const lo = isNaN(yMin) ? 0 : yMin;
+      const hi = isNaN(yMax) ? 50 : yMax;
+      const pdC = Math.min(Math.max(pd, lo), hi);
+      const x = -1 * ((y * k) - (k * pdC));
+      const dur = Math.abs(pdC - y) * (DT / PT);
+      const dir = x > 0 ? 'buka (OPEN)' : (x < 0 ? 'tutup (CLOSE)' : '—');
+      el.textContent = 'Δ=' + (pdC - y).toFixed(2) + ' cm, x ' + (x >= 0 ? '+' : '') + x.toFixed(4) + ' → ' + dir + ', ~' + dur.toFixed(2) + ' s';
     }
 
-    function manualValve(action) {
-      const raw = document.getElementById('manual_move_cm').value.trim();
-      const cm = parseFloat(raw.replace(',', '.'));
-      if (isNaN(cm) || cm <= 0) {
+    function manualValveOn() {
+      const raw = document.getElementById('manual_pd_cm').value.trim();
+      const pd = parseFloat(raw.replace(',', '.'));
+      if (isNaN(pd)) {
         const alert = document.getElementById('valve_alert');
         alert.style.display = 'block';
         alert.className = 'alert error';
-        alert.textContent = '❌ Isi panjang gerak (cm) lebih dulu.';
+        alert.textContent = '❌ Isi PD (cm) lebih dulu.';
         setTimeout(() => alert.style.display = 'none', 3500);
         return;
       }
-      const secEst = document.getElementById('manual_move_hint').textContent;
-      showLoading(action === 'open' ? '🟢 Membuka…' : '🔴 Menutup…');
-      fetch('/valve/' + action + '?cm=' + encodeURIComponent(cm))
+      const hint = document.getElementById('manual_move_hint').textContent;
+      showLoading('ON…');
+      fetch('/valve/on?pd=' + encodeURIComponent(pd))
         .then(r => r.json().then(d => ({ ok: r.ok, d })))
         .then(({ ok, d }) => {
           hideLoading();
@@ -939,14 +986,12 @@ function fetchLogInfo() {
           alert.style.display = 'block';
           if (ok && d.success) {
             alert.className = 'alert success';
-            alert.textContent = action === 'open'
-              ? ('✅ Buka ' + cm + ' cm dijadwalkan (' + secEst + ').')
-              : ('✅ Tutup ' + cm + ' cm dijadwalkan (' + secEst + ').');
+            alert.textContent = '✅ ON → target ' + d.target_cm + ' cm. ' + hint;
           } else {
             alert.className = 'alert error';
-            alert.textContent = '❌ ' + (d.error || 'Gagal (sibuk atau sudah di ujung).');
+            alert.textContent = '❌ ' + (d.error || 'Gagal.');
           }
-          setTimeout(() => alert.style.display = 'none', 5000);
+          setTimeout(() => alert.style.display = 'none', 6000);
         })
         .catch(() => {
           hideLoading();
@@ -964,9 +1009,9 @@ function fetchLogInfo() {
       const ymax = parseFloat(String(document.getElementById('act_y_max').value).replace(',', '.'));
       const spd  = parseFloat(String(document.getElementById('act_speed').value).replace(',', '.'));
       const dur  = parseFloat(String(document.getElementById('act_max_dur').value).replace(',', '.'));
-      const mcm  = parseFloat(String(document.getElementById('man_stroke_full').value).replace(',', '.'));
-      const mfs  = parseFloat(String(document.getElementById('man_dur_full').value).replace(',', '.'));
-      if ([hmin,hmax,ymin,ymax,spd,dur,mcm,mfs].some(x => isNaN(x))) {
+      const pt  = parseFloat(String(document.getElementById('pt_total').value).replace(',', '.'));
+      const dt  = parseFloat(String(document.getElementById('dt_total').value).replace(',', '.'));
+      if ([hmin,hmax,ymin,ymax,spd,dur,pt,dt].some(x => isNaN(x))) {
         const el = document.getElementById('actuator_alert');
         el.className = 'alert error';
         el.textContent = '❌ Semua field harus angka valid.';
@@ -977,7 +1022,7 @@ function fetchLogInfo() {
       const q = 'hmin=' + encodeURIComponent(hmin) + '&hmax=' + encodeURIComponent(hmax)
         + '&ymin=' + encodeURIComponent(ymin) + '&ymax=' + encodeURIComponent(ymax)
         + '&speed=' + encodeURIComponent(spd) + '&maxdur=' + encodeURIComponent(dur)
-        + '&mstroke=' + encodeURIComponent(mcm) + '&mfulls=' + encodeURIComponent(mfs);
+        + '&pt=' + encodeURIComponent(pt) + '&dt=' + encodeURIComponent(dt);
       showLoading('Menyimpan setting aktuator…');
       fetch('/actuator/save?' + q)
         .then(r => r.json())
@@ -1041,8 +1086,10 @@ void setupWebServer() {
         doc["act_y_tgt"]   = serialized(String(g_y_target, 2));
         doc["act_busy"]    = actuatorIsBusy();
         doc["act_stroke_cm"] = ACT_STROKE_PHYSICAL_CM;
-        doc["man_ref_cm"]    = MANUAL_REF_STROKE_CM;
-        doc["man_ref_s"]     = MANUAL_REF_DURATION_S;
+        doc["pt_cm"]         = PT_TOTAL_CM;
+        doc["dt_s"]          = DT_TOTAL_S;
+        doc["man_ref_cm"]    = PT_TOTAL_CM;
+        doc["man_ref_s"]     = DT_TOTAL_S;
         doc["man_speed"]     = serialized(String(manualOpenCloseSpeedCmS(), 3));
         String json;
         serializeJson(doc, json);
@@ -1052,15 +1099,17 @@ void setupWebServer() {
     server.on("/actuator/save", HTTP_GET, []() {
         float nhmin = ACT_H_MIN, nhmax = ACT_H_MAX, nymin = ACT_Y_MIN, nymax = ACT_Y_MAX;
         float nspd = ACT_SPEED_CM_S, ndur = ACT_MAX_DUR_S;
-        float nmcm = MANUAL_REF_STROKE_CM, nms = MANUAL_REF_DURATION_S;
+        float npt = PT_TOTAL_CM, ndt = DT_TOTAL_S;
         if (server.hasArg("hmin")) nhmin = server.arg("hmin").toFloat();
         if (server.hasArg("hmax")) nhmax = server.arg("hmax").toFloat();
         if (server.hasArg("ymin")) nymin = server.arg("ymin").toFloat();
         if (server.hasArg("ymax")) nymax = server.arg("ymax").toFloat();
         if (server.hasArg("speed")) nspd = server.arg("speed").toFloat();
         if (server.hasArg("maxdur")) ndur = server.arg("maxdur").toFloat();
-        if (server.hasArg("mstroke")) nmcm = server.arg("mstroke").toFloat();
-        if (server.hasArg("mfulls")) nms = server.arg("mfulls").toFloat();
+        if (server.hasArg("pt")) npt = server.arg("pt").toFloat();
+        if (server.hasArg("dt")) ndt = server.arg("dt").toFloat();
+        if (server.hasArg("mstroke")) npt = server.arg("mstroke").toFloat();
+        if (server.hasArg("mfulls")) ndt = server.arg("mfulls").toFloat();
 
         if (nymin < 0) nymin = 0;
         if (nymax > ACT_STROKE_PHYSICAL_CM) nymax = ACT_STROKE_PHYSICAL_CM;
@@ -1072,12 +1121,12 @@ void setupWebServer() {
         } else if (nymax < nymin) {
             doc["success"] = false;
             doc["error"]   = "Stroke max harus >= stroke min";
-        } else if (nmcm < 0.5f || nmcm > ACT_STROKE_PHYSICAL_CM) {
+        } else if (npt < 1.f || npt > ACT_STROKE_PHYSICAL_CM) {
             doc["success"] = false;
-            doc["error"]   = "Stroke referensi manual: 0.5–50 cm";
-        } else if (nms < 0.2f || nms > 600.f) {
+            doc["error"]   = "PT (panjang total): 1–50 cm";
+        } else if (ndt < 0.2f || ndt > 600.f) {
             doc["success"] = false;
-            doc["error"]   = "Durasi referensi manual: 0.2–600 s";
+            doc["error"]   = "DT (durasi total): 0.2–600 s";
         } else {
             if (nspd < 0.05f) nspd = 0.05f;
             if (nspd > 25.f) nspd = 25.f;
@@ -1089,8 +1138,8 @@ void setupWebServer() {
             ACT_Y_MAX      = nymax;
             ACT_SPEED_CM_S = nspd;
             ACT_MAX_DUR_S  = ndur;
-            MANUAL_REF_STROKE_CM  = nmcm;
-            MANUAL_REF_DURATION_S = nms;
+            PT_TOTAL_CM = npt;
+            DT_TOTAL_S  = ndt;
             if (g_y_current < ACT_Y_MIN) g_y_current = ACT_Y_MIN;
             if (g_y_current > ACT_Y_MAX) g_y_current = ACT_Y_MAX;
             saveActuatorSettingsToNVS();
@@ -1113,6 +1162,31 @@ void setupWebServer() {
                       TEMP1_OFFSET, HUM1_OFFSET, TEMP2_OFFSET, HUM2_OFFSET);
         server.send(200, "application/json",
                     saved ? "{\"success\":true}" : "{\"success\":false}");
+    });
+
+    server.on("/valve/on", HTTP_GET, []() {
+        if (actuatorIsBusy()) {
+            server.send(409, "application/json",
+                        "{\"success\":false,\"error\":\"Aktuator sedang bergerak\"}");
+            return;
+        }
+        if (!server.hasArg("pd")) {
+            server.send(400, "application/json",
+                        "{\"success\":false,\"error\":\"Parameter pd (cm) wajib\"}");
+            return;
+        }
+        float pd = server.arg("pd").toFloat();
+        if (!manualValveOn(pd)) {
+            server.send(400, "application/json",
+                        "{\"success\":false,\"error\":\"Sudah di target atau pd tidak valid\"}");
+            return;
+        }
+        JsonDocument doc;
+        doc["success"]   = true;
+        doc["target_cm"] = g_y_target;
+        String json;
+        serializeJson(doc, json);
+        server.send(200, "application/json", json);
     });
 
     server.on("/setinterval", HTTP_GET, []() {
