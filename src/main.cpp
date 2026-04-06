@@ -51,8 +51,9 @@ RTC_DS3231 rtc;
 Preferences prefs;
 
 // --- Log LittleFS ---
-#define LOG_FILE          "/silo_log.json"
-#define LOG_INTERVAL_MS   3600000UL  // 1 jam
+#define LOG_FILE                  "/silo_log.json"
+#define LOG_INTERVAL_DEFAULT_MS   3600000UL  // 1 jam
+unsigned long LOG_INTERVAL_MS_VAR = LOG_INTERVAL_DEFAULT_MS;
 unsigned long lastLogTime = 0;
 bool littleFsReady = false;
 bool firstLogDone = false;
@@ -87,6 +88,7 @@ float ACT_MAX_DUR_S    = 20.0f;
 /** Manual: panjang total PT (cm) & durasi total DT (s) → 1 cm memakan DT/PT detik */
 float PT_TOTAL_CM  = 50.0f;
 float DT_TOTAL_S   = 29.0f;
+float g_y_previous     = 0.0f;
 float g_y_current      = 0.0f;
 float g_y_target       = 0.0f;
 
@@ -97,6 +99,7 @@ static unsigned long g_actPhaseEnd = 0;
 static unsigned long g_actMoveMs   = 0;
 static int8_t   g_actDir       = 0;
 static float    g_actPendingY  = 0.0f;
+static float    g_lastDurationS = 0.0f;  // durasi gerak terakhir (detik)
 
 // --- Interval relay ---
 unsigned long RELAY_CHECK_MS  = 300000UL;
@@ -135,6 +138,21 @@ bool saveCalibrationToNVS() {
     Serial.printf("[NVS] Kalibrasi disimpan → T1:%.1f H1:%.1f T2:%.1f H2:%.1f\n",
                   TEMP1_OFFSET, HUM1_OFFSET, TEMP2_OFFSET, HUM2_OFFSET);
     return true;
+}
+
+void loadSystemSettingsFromNVS() {
+    prefs.begin("sys", true);
+    unsigned long v = prefs.getULong("log_ms", LOG_INTERVAL_DEFAULT_MS);
+    prefs.end();
+    if (v < 1000UL) v = 1000UL;                // min 1 detik
+    if (v > 86400000UL) v = 86400000UL;        // max 1 hari
+    LOG_INTERVAL_MS_VAR = v;
+}
+
+void saveSystemSettingsToNVS() {
+    prefs.begin("sys", false);
+    prefs.putULong("log_ms", LOG_INTERVAL_MS_VAR);
+    prefs.end();
 }
 
 void loadActuatorFromNVS() {
@@ -206,6 +224,7 @@ bool openValve(float cmRequested);
 bool closeValve(float cmRequested);
 void updateActuatorFromHumidity();
 bool writeLogManual(float y_sebelum_cm, float y_input_cm);
+bool setRtcFromYmdHms(int y, int mo, int d, int h, int mi, int s);
 
 void relayOn(uint8_t pin) {
     digitalWrite(pin, RELAY_ACTIVE_LOW ? LOW : HIGH);
@@ -268,8 +287,10 @@ void actuatorService() {
 bool startActuatorMove(int8_t dir, unsigned long durationMs, float newY) {
     if (g_actState != ACT_ST_IDLE) return false;
     if (durationMs < 50) durationMs = 50;
+    g_y_previous  = g_y_current;
     g_actDir       = dir;
     g_actMoveMs    = durationMs;
+    g_lastDurationS = durationMs / 1000.0f;
     g_actPendingY  = newY;
     valveRelaysIdle();
     g_actState     = ACT_ST_SETTLE;
@@ -467,6 +488,15 @@ bool syncNTP() {
     return true;
 }
 
+bool setRtcFromYmdHms(int y, int mo, int d, int h, int mi, int s) {
+    if (y < 2020 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+        h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59) {
+        return false;
+    }
+    rtc.adjust(DateTime(y, mo, d, h, mi, s));
+    return true;
+}
+
 // ============================================================
 //  HTML PAGE
 // ============================================================
@@ -580,7 +610,7 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
       <span class="value ok" id="valve_status">-</span>
     </div>
     <div class="row">
-      <span class="label">Target posisi (dari RH)</span>
+      <span class="label">Posisi sebelumnya</span>
       <span class="value" id="act_y_tgt_disp">-</span>
     </div>
     <div class="row">
@@ -770,6 +800,33 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
   <div id="log_alert" class="alert"></div>
 </div>
 
+  <!-- Card System -->
+  <div class="card">
+    <h2>🕒 System (RTC & Log)</h2>
+    <div class="row">
+      <span class="label">RTC sekarang</span>
+      <span class="value ok" id="rtc_now">-</span>
+    </div>
+    <div style="display:flex; gap:8px; margin-top:8px;">
+      <button class="btn" style="flex:1;" onclick="syncRtcFromBrowser()">Sinkron RTC (waktu device)</button>
+      <button class="btn" style="flex:1;" onclick="syncRtcFromNtp()">Sinkron RTC dari NTP</button>
+    </div>
+    <div id="rtc_alert" class="alert"></div>
+
+    <hr class="divider">
+    <div class="row">
+      <span class="label">Interval log data</span>
+      <span class="value" id="log_interval_view">-</span>
+    </div>
+    <div class="form-group" style="margin-top:8px; margin-bottom:0;">
+      <label>Ubah interval log (detik)</label>
+      <input type="text" inputmode="numeric" id="log_interval_input" autocomplete="off"
+        class="interval-input" placeholder="contoh: 3600">
+      <button class="btn" onclick="setLogInterval()">Simpan interval log</button>
+    </div>
+    <div id="log_interval_alert" class="alert"></div>
+  </div>
+
   <p class="timestamp" id="ts">Update terakhir: -</p>
 
   <script>
@@ -811,7 +868,7 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
 
       document.getElementById('valve_status').textContent = d.valve_status;
       document.getElementById('valve_status').style.color = '#4ecca3';
-      document.getElementById('act_y_tgt_disp').textContent = d.act_y_tgt + ' cm';
+      document.getElementById('act_y_tgt_disp').textContent = d.act_y_prev + ' cm';
       document.getElementById('avg_hum').textContent = d.avg_hum + ' %';
       document.getElementById('act_stroke_lbl').textContent = d.act_stroke_cm;
       document.getElementById('act_speed_lbl').textContent = d.act_speed;
@@ -842,6 +899,11 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
       document.getElementById('relay_interval').textContent = formatIntervalMs(ms);
       if (!relayIntervalEditing)
         document.getElementById('relay_interval_input').value = Math.round(ms / 1000);
+
+      document.getElementById('rtc_now').textContent = d.rtc_now || '-';
+      document.getElementById('log_interval_view').textContent = formatIntervalMs(d.log_interval_ms || 0);
+      if (document.activeElement.id !== 'log_interval_input')
+        document.getElementById('log_interval_input').value = Math.round((d.log_interval_ms || 0) / 1000);
 
       fetchLogInfo();   // ← DI SINI yang benar ✅
     })
@@ -955,6 +1017,68 @@ function fetchLogInfo() {
           hideLoading();
           showIntervalAlert(false, '❌ Gagal mengubah interval.');
         });
+    }
+
+    function showAlert(id, ok, text, timeoutMs = 3500) {
+      const el = document.getElementById(id);
+      el.style.display = 'block';
+      el.className = 'alert ' + (ok ? 'success' : 'error');
+      el.textContent = text;
+      setTimeout(() => { el.style.display = 'none'; }, timeoutMs);
+    }
+
+    function syncRtcFromBrowser() {
+      const n = new Date();
+      const q = 'y=' + n.getFullYear() + '&mo=' + (n.getMonth() + 1) + '&d=' + n.getDate()
+        + '&h=' + n.getHours() + '&mi=' + n.getMinutes() + '&s=' + n.getSeconds();
+      showLoading('Sinkron RTC...');
+      fetch('/rtc/set?' + q)
+        .then(r => r.json())
+        .then(d => {
+          hideLoading();
+          showAlert('rtc_alert', !!d.success, d.success ? ('✅ RTC diset: ' + d.rtc_now) : ('❌ ' + (d.error || 'Gagal')));
+          fetchData();
+        })
+        .catch(() => { hideLoading(); showAlert('rtc_alert', false, '❌ Koneksi gagal'); });
+    }
+
+    function syncRtcFromNtp() {
+      showLoading('Sinkron RTC via NTP...');
+      fetch('/rtc/ntp')
+        .then(r => r.json())
+        .then(d => {
+          hideLoading();
+          showAlert('rtc_alert', !!d.success, d.success ? ('✅ RTC sinkron NTP: ' + d.rtc_now) : ('❌ ' + (d.error || 'Gagal')));
+          fetchData();
+        })
+        .catch(() => { hideLoading(); showAlert('rtc_alert', false, '❌ Koneksi gagal'); });
+    }
+
+    function setLogInterval() {
+      const raw = document.getElementById('log_interval_input').value.trim();
+      const sec = parseFloat(raw.replace(',', '.'));
+      if (isNaN(sec) || sec < 1) {
+        showAlert('log_interval_alert', false, '❌ Minimal 1 detik.');
+        return;
+      }
+      if (sec > 86400) {
+        showAlert('log_interval_alert', false, '❌ Maksimal 86400 detik (1 hari).');
+        return;
+      }
+      const ms = Math.round(sec * 1000);
+      showLoading('Menyimpan interval log...');
+      fetch('/log/setinterval?ms=' + ms)
+        .then(r => r.json())
+        .then(d => {
+          hideLoading();
+          if (d.success) {
+            document.getElementById('log_interval_input').value = Math.round(d.log_interval_ms / 1000);
+            document.getElementById('log_interval_view').textContent = formatIntervalMs(d.log_interval_ms);
+          }
+          showAlert('log_interval_alert', !!d.success,
+            d.success ? ('✅ Interval log: ' + formatIntervalMs(d.log_interval_ms)) : ('❌ ' + (d.error || 'Gagal')));
+        })
+        .catch(() => { hideLoading(); showAlert('log_interval_alert', false, '❌ Koneksi gagal'); });
     }
 
     function updateManualMoveHint() {
@@ -1095,6 +1219,8 @@ void setupWebServer() {
         doc["h2off"]           = HUM2_OFFSET;
         doc["relay_interval_ms"]  = RELAY_CHECK_MS;
         doc["relay_interval_min"] = serialized(String(RELAY_CHECK_MS / 60000.0f, 1));
+        doc["log_interval_ms"]    = LOG_INTERVAL_MS_VAR;
+        doc["rtc_now"]            = getTimestamp();
         doc["act_h_min"]   = ACT_H_MIN;
         doc["act_h_max"]   = ACT_H_MAX;
         doc["act_y_min"]   = ACT_Y_MIN;
@@ -1103,6 +1229,7 @@ void setupWebServer() {
         doc["act_max_dur"] = ACT_MAX_DUR_S;
         doc["act_y_cur"]   = serialized(String(g_y_current, 2));
         doc["act_y_tgt"]   = serialized(String(g_y_target, 2));
+        doc["act_y_prev"]  = serialized(String(g_y_previous, 2));
         doc["act_busy"]    = actuatorIsBusy();
         doc["act_stroke_cm"] = ACT_STROKE_PHYSICAL_CM;
         doc["pt_cm"]         = PT_TOTAL_CM;
@@ -1226,6 +1353,67 @@ void setupWebServer() {
         server.send(200, "application/json", json);
     });
 
+    server.on("/log/setinterval", HTTP_GET, []() {
+        JsonDocument doc;
+        if (!server.hasArg("ms")) {
+            doc["success"] = false;
+            doc["error"]   = "Parameter ms wajib";
+        } else {
+            long v = server.arg("ms").toInt();
+            if (v < 1000L) v = 1000L;
+            if (v > 86400000L) v = 86400000L;
+            LOG_INTERVAL_MS_VAR = (unsigned long)v;
+            saveSystemSettingsToNVS();
+            doc["success"] = true;
+            doc["log_interval_ms"] = LOG_INTERVAL_MS_VAR;
+            Serial.printf("[LOG] Interval log diubah -> %lu ms\n", LOG_INTERVAL_MS_VAR);
+        }
+        String json;
+        serializeJson(doc, json);
+        server.send(200, "application/json", json);
+    });
+
+    server.on("/rtc/set", HTTP_GET, []() {
+        JsonDocument doc;
+        if (!server.hasArg("y") || !server.hasArg("mo") || !server.hasArg("d") ||
+            !server.hasArg("h") || !server.hasArg("mi") || !server.hasArg("s")) {
+            doc["success"] = false;
+            doc["error"]   = "Parameter waktu belum lengkap";
+        } else {
+            bool ok = setRtcFromYmdHms(
+                server.arg("y").toInt(),
+                server.arg("mo").toInt(),
+                server.arg("d").toInt(),
+                server.arg("h").toInt(),
+                server.arg("mi").toInt(),
+                server.arg("s").toInt()
+            );
+            doc["success"] = ok;
+            if (!ok) doc["error"] = "Format waktu tidak valid";
+            doc["rtc_now"] = getTimestamp();
+            if (ok) Serial.printf("[RTC] Set manual -> %s\n", getTimestamp().c_str());
+        }
+        String json;
+        serializeJson(doc, json);
+        server.send(200, "application/json", json);
+    });
+
+    server.on("/rtc/ntp", HTTP_GET, []() {
+        JsonDocument doc;
+        if (!wifiConnected) {
+            doc["success"] = false;
+            doc["error"]   = "Butuh koneksi STA/router untuk NTP";
+        } else {
+            bool ok = syncNTP();
+            doc["success"] = ok;
+            if (!ok) doc["error"] = "Sync NTP gagal";
+            doc["rtc_now"] = getTimestamp();
+        }
+        String json;
+        serializeJson(doc, json);
+        server.send(200, "application/json", json);
+    });
+
     server.on("/valve/open", HTTP_GET, []() {
         if (actuatorIsBusy()) {
             server.send(409, "application/json",
@@ -1329,22 +1517,21 @@ bool initLittleFS() {
     return true;
 }
 
-// Tulis log ke LittleFS
+// Tulis log JSON ke LittleFS
 bool writeLog(String event = "SCHEDULED") {
   File file = LittleFS.open(LOG_FILE, FILE_APPEND);
   if (!file) {
       Serial.println("[LittleFS] ERROR: Gagal buka file log!");
       return false;
   }
-
   JsonDocument doc;
-  doc["Time"]  = g_timestamp;
-  doc["Event"] = event;
-  doc["T1"]    = serialized(String(g_temp1, 2));
-  doc["H1"]    = serialized(String(g_hum1, 2));
-  doc["T2"]    = serialized(String(g_temp2, 2));
-  doc["H2"]    = serialized(String(g_hum2, 2));
-  doc["valve"] = g_valve_status;
+  doc["Time"]   = g_timestamp;
+  doc["Event"]  = event;
+  doc["T1"]     = serialized(String(g_temp1, 2));
+  doc["H1"]     = serialized(String(g_hum1, 2));
+  doc["T2"]     = serialized(String(g_temp2, 2));
+  doc["H2"]     = serialized(String(g_hum2, 2));
+  doc["durasi"] = serialized(String(g_lastDurationS, 3));
 
   String line;
   serializeJson(doc, line);
@@ -1362,7 +1549,6 @@ bool writeLogManual(float y_sebelum_cm, float y_input_cm) {
         Serial.println("[LittleFS] ERROR: Gagal buka file log!");
         return false;
     }
-
     JsonDocument doc;
     doc["Time"]      = g_timestamp;
     doc["Event"]     = "MANUAL_ON";
@@ -1370,7 +1556,7 @@ bool writeLogManual(float y_sebelum_cm, float y_input_cm) {
     doc["H1"]        = serialized(String(g_hum1, 2));
     doc["T2"]        = serialized(String(g_temp2, 2));
     doc["H2"]        = serialized(String(g_hum2, 2));
-    doc["valve"]     = g_valve_status;
+    doc["durasi"]    = serialized(String(g_lastDurationS, 3));
     doc["y_sebelum"] = serialized(String(y_sebelum_cm, 2));
     doc["y_input"]   = serialized(String(y_input_cm, 2));
 
@@ -1478,6 +1664,7 @@ void setup() {
     // Load kalibrasi dari NVS
     loadCalibration();
     loadActuatorFromNVS();
+    loadSystemSettingsFromNVS();
     updateValveStatusFromPosition();
 
     // Init LittleFS
@@ -1557,14 +1744,14 @@ void loop() {
   //     updateActuatorFromHumidity();
   // }
 
-  // Log pertama saat boot, lalu setiap 1 jam
+  // Log pertama saat boot, lalu mengikuti interval log yang diset user
   if (littleFsReady && !isnan(g_raw_temp1)) {
       if (!firstLogDone) {
           writeLog();
           lastLogTime  = nowMs;
           firstLogDone = true;
           Serial.println("[LittleFS] Log pertama saat boot tersimpan!");
-      } else if (nowMs - lastLogTime >= LOG_INTERVAL_MS) {
+      } else if (nowMs - lastLogTime >= LOG_INTERVAL_MS_VAR) {
           lastLogTime = nowMs;
           writeLog();
       }
