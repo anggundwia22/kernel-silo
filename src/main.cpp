@@ -1,4 +1,4 @@
-#include <SPIFFS.h>
+#include <LittleFS.h>
 #include <Arduino.h>
 #include <DHT.h>
 #include <RTClib.h>
@@ -47,11 +47,11 @@ RTC_DS3231 rtc;
 // --- Preferences (NVS) ---
 Preferences prefs;
 
-// --- Log SPIFFS ---
+// --- Log LittleFS ---
 #define LOG_FILE          "/silo_log.json"
 #define LOG_INTERVAL_MS   3600000UL  // 1 jam
 unsigned long lastLogTime = 0;
-bool spiffsReady = false;
+bool littleFsReady = false;
 bool firstLogDone = false;
 
 // --- Web Server ---
@@ -151,7 +151,7 @@ void openValve() {
   digitalWrite(LED_OPEN_PIN, LOW);  // LED nyala (active-low ke ground)
   Serial.println("[RELAY] Valve DIBUKA");
   // Log perubahan valve
-  if (spiffsReady) writeLog("VALVE_OPEN");
+  if (littleFsReady) writeLog("VALVE_OPEN");
 }
 
 void closeValve() {
@@ -167,7 +167,7 @@ void closeValve() {
   digitalWrite(LED_OPEN_PIN, HIGH);   // LED mati
   Serial.println("[RELAY] Valve DITUTUP");
   // Log perubahan valve
-  if (spiffsReady) writeLog("VALVE_CLOSE");
+  if (littleFsReady) writeLog("VALVE_CLOSE");
 }
 
 void checkAndControlValve() {
@@ -703,7 +703,7 @@ void setupWebServer() {
 
     // Download log sebagai file JSON
 server.on("/log/download", HTTP_GET, []() {
-    File file = SPIFFS.open(LOG_FILE, FILE_READ);
+    File file = LittleFS.open(LOG_FILE, FILE_READ);
     if (!file) {
         server.send(404, "text/plain", "Log kosong, belum ada data.");
         return;
@@ -717,7 +717,7 @@ server.on("/log/download", HTTP_GET, []() {
 
 // Lihat log langsung di browser
 server.on("/log/view", HTTP_GET, []() {
-    File file = SPIFFS.open(LOG_FILE, FILE_READ);
+    File file = LittleFS.open(LOG_FILE, FILE_READ);
     if (!file) {
         server.send(200, "text/plain", "Log kosong.");
         return;
@@ -736,9 +736,9 @@ server.on("/log/clear", HTTP_GET, []() {
 // Info storage
 server.on("/log/info", HTTP_GET, []() {
     JsonDocument doc;
-    doc["total_kb"]   = SPIFFS.totalBytes() / 1024;
-    doc["used_kb"]    = SPIFFS.usedBytes() / 1024;
-    doc["free_kb"]    = (SPIFFS.totalBytes() - SPIFFS.usedBytes()) / 1024;
+    doc["total_kb"]   = LittleFS.totalBytes() / 1024;
+    doc["used_kb"]    = LittleFS.usedBytes() / 1024;
+    doc["free_kb"]    = (LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024;
     doc["entries"]    = countLogEntries();
     String json;
     serializeJson(doc, json);
@@ -759,23 +759,23 @@ server.begin();
     Serial.println("[WEB] Server started!");
 }
 
-// Init SPIFFS
-bool initSPIFFS() {
-    if (!SPIFFS.begin(true)) {
-        Serial.println("[SPIFFS] ERROR: Gagal mount!");
+// Init LittleFS
+bool initLittleFS() {
+    if (!LittleFS.begin(true)) {
+        Serial.println("[LittleFS] ERROR: Gagal mount!");
         return false;
     }
-    Serial.printf("[SPIFFS] OK. Total: %d KB, Used: %d KB\n",
-                  SPIFFS.totalBytes() / 1024,
-                  SPIFFS.usedBytes() / 1024);
+    Serial.printf("[LittleFS] OK. Total: %d KB, Used: %d KB\n",
+                  LittleFS.totalBytes() / 1024,
+                  LittleFS.usedBytes() / 1024);
     return true;
 }
 
-// Tulis log ke SPIFFS
+// Tulis log ke LittleFS
 bool writeLog(String event = "SCHEDULED") {
-  File file = SPIFFS.open(LOG_FILE, FILE_APPEND);
+  File file = LittleFS.open(LOG_FILE, FILE_APPEND);
   if (!file) {
-      Serial.println("[SPIFFS] ERROR: Gagal buka file log!");
+      Serial.println("[LittleFS] ERROR: Gagal buka file log!");
       return false;
   }
 
@@ -793,21 +793,21 @@ bool writeLog(String event = "SCHEDULED") {
   file.println(line);
   file.close();
 
-  Serial.println("[SPIFFS] Log [" + event + "]: " + line);
+  Serial.println("[LittleFS] Log [" + event + "]: " + line);
   return true;
 }
 
 // Hapus log
 void clearLog() {
-    if (SPIFFS.exists(LOG_FILE)) {
-        SPIFFS.remove(LOG_FILE);
-        Serial.println("[SPIFFS] Log dihapus!");
+    if (LittleFS.exists(LOG_FILE)) {
+        LittleFS.remove(LOG_FILE);
+        Serial.println("[LittleFS] Log dihapus!");
     }
 }
 
 // Hitung jumlah baris log
 int countLogEntries() {
-    File file = SPIFFS.open(LOG_FILE, FILE_READ);
+    File file = LittleFS.open(LOG_FILE, FILE_READ);
     if (!file) return 0;
     int count = 0;
     while (file.available()) {
@@ -897,8 +897,8 @@ void setup() {
     // Load kalibrasi dari NVS
     loadCalibration();
 
-    // Init SPIFFS
-    spiffsReady = initSPIFFS();
+    // Init LittleFS
+    littleFsReady = initLittleFS();
 
     wifiConnected = connectWiFi();
     if (wifiConnected) {
@@ -956,12 +956,12 @@ void loop() {
   }
 
   // Log pertama saat boot, lalu setiap 1 jam
-  if (spiffsReady && !isnan(g_raw_temp1)) {
+  if (littleFsReady && !isnan(g_raw_temp1)) {
       if (!firstLogDone) {
           writeLog();
           lastLogTime  = nowMs;
           firstLogDone = true;
-          Serial.println("[SPIFFS] Log pertama saat boot tersimpan!");
+          Serial.println("[LittleFS] Log pertama saat boot tersimpan!");
       } else if (nowMs - lastLogTime >= LOG_INTERVAL_MS) {
           lastLogTime = nowMs;
           writeLog();
