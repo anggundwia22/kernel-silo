@@ -15,6 +15,10 @@
 const char* WIFI_SSID     = "SRS";
 const char* WIFI_PASSWORD = "SRS@2023";
 const int   WIFI_TIMEOUT  = 15;
+
+/** Hotspot ESP32 — WebUI bisa diakses tanpa internet (hubungkan HP/PC ke SSID ini) */
+const char* WIFI_AP_SSID     = "KernelSilo";
+const char* WIFI_AP_PASSWORD = "12345678";  // WPA2: minimal 8 karakter
 const char* NTP_SERVER    = "id.pool.ntp.org";
 const char* NTP_SERVER2   = "time.google.com";
 const char* NTP_SERVER3   = "time.cloudflare.com";
@@ -99,7 +103,9 @@ unsigned long RELAY_CHECK_MS  = 300000UL;
 unsigned long lastRelayCheck  = 0;
 
 // --- WiFi ---
-bool wifiConnected = false;
+bool wifiConnected = false;   // STA ke router (opsional, untuk internet/NTP)
+bool softApOn      = false;   // AP bawaan ESP32 — akses lokal tanpa internet
+bool g_serveHttp   = false;   // WebServer sudah begin() — handleClient aktif
 unsigned long lastWifiCheck = 0;
 #define WIFI_CHECK_INTERVAL 5000UL  // cek setiap 1 menit
 
@@ -199,6 +205,7 @@ bool manualValveOn(float PD);
 bool openValve(float cmRequested);
 bool closeValve(float cmRequested);
 void updateActuatorFromHumidity();
+bool writeLogManual(float y_sebelum_cm, float y_input_cm);
 
 void relayOn(uint8_t pin) {
     digitalWrite(pin, RELAY_ACTIVE_LOW ? LOW : HIGH);
@@ -286,6 +293,7 @@ bool manualValveOn(float PD) {
     if (actuatorIsBusy()) return false;
 
     float y = g_y_current;
+    float y_log_before = y;
     float PT = PT_TOTAL_CM;
     float DT = DT_TOTAL_S;
     if (PT < 1.f) PT = 1.f;
@@ -314,7 +322,7 @@ bool manualValveOn(float PD) {
     if (!startActuatorMove(dir, ms, PDc)) return false;
     Serial.printf("[ACT] ON  PD=%.2f cm  Y=%.2f  x=%.4f  dur=%.2fs  %s\n",
                   PDc, y, x, dur_s, dir > 0 ? "OPEN" : "CLOSE");
-    if (littleFsReady) writeLog("VALVE_ON");
+    if (littleFsReady) writeLogManual(y_log_before, PDc);
     return true;
 }
 
@@ -348,6 +356,8 @@ bool closeValve(float cmRequested) {
     return true;
 }
 
+// --- MODE AUTO (RH → posisi) — DINONAKTIFKAN; aktifkan kembali dengan #if 1 ---
+#if 0
 void updateActuatorFromHumidity() {
     float H = g_hum1;
     if (isnan(H)) {
@@ -400,6 +410,11 @@ void updateActuatorFromHumidity() {
     if (!startActuatorMove(dir, moveMs, newY))
         Serial.println("[ACT] Gerak ditolak (masih sibuk)");
 }
+#else
+void updateActuatorFromHumidity() {
+    (void)0;  // mode auto mati
+}
+#endif
 
 // ============================================================
 //  HELPER
@@ -1056,6 +1071,10 @@ function fetchLogInfo() {
 // ============================================================
 
 void setupWebServer() {
+    static bool s_webInited = false;
+    if (s_webInited) return;
+    s_webInited = true;
+
     server.on("/", HTTP_GET, []() {
         server.send(200, "text/html", HTML_PAGE);
     });
@@ -1294,6 +1313,7 @@ server.onNotFound([]() {
 });
 
 server.begin();
+    g_serveHttp = true;
     Serial.println("[WEB] Server started!");
 }
 
@@ -1335,6 +1355,34 @@ bool writeLog(String event = "SCHEDULED") {
   return true;
 }
 
+/** Log manual ON: sama seperti writeLog() + posisi sebelum & input target (cm). */
+bool writeLogManual(float y_sebelum_cm, float y_input_cm) {
+    File file = LittleFS.open(LOG_FILE, FILE_APPEND);
+    if (!file) {
+        Serial.println("[LittleFS] ERROR: Gagal buka file log!");
+        return false;
+    }
+
+    JsonDocument doc;
+    doc["Time"]      = g_timestamp;
+    doc["Event"]     = "MANUAL_ON";
+    doc["T1"]        = serialized(String(g_temp1, 2));
+    doc["H1"]        = serialized(String(g_hum1, 2));
+    doc["T2"]        = serialized(String(g_temp2, 2));
+    doc["H2"]        = serialized(String(g_hum2, 2));
+    doc["valve"]     = g_valve_status;
+    doc["y_sebelum"] = serialized(String(y_sebelum_cm, 2));
+    doc["y_input"]   = serialized(String(y_input_cm, 2));
+
+    String line;
+    serializeJson(doc, line);
+    file.println(line);
+    file.close();
+
+    Serial.println("[LittleFS] Log [MANUAL_ON]: " + line);
+    return true;
+}
+
 // Hapus log
 void clearLog() {
     if (LittleFS.exists(LOG_FILE)) {
@@ -1359,24 +1407,20 @@ int countLogEntries() {
 void checkWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
       if (!wifiConnected) {
-          // WiFi baru tersambung kembali
           wifiConnected = true;
-          Serial.printf("[WiFi] Tersambung kembali! IP: http://%s\n",
+          Serial.printf("[WiFi STA] tersambung → http://%s\n",
                         WiFi.localIP().toString().c_str());
           syncNTP();
-          setupWebServer();
       }
       return;
   }
 
-  // WiFi terputus
   if (wifiConnected) {
       wifiConnected = false;
-      Serial.println("[WiFi] ⚠️ TERPUTUS! Mencoba reconnect...");
+      Serial.println("[WiFi STA] terputus — coba reconnect (AP tetap hidup)…");
   }
 
-  // Coba reconnect
-  Serial.print("[WiFi] Reconnecting");
+  Serial.print("[WiFi STA] Reconnecting");
   WiFi.disconnect();
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -1384,17 +1428,16 @@ void checkWiFi() {
       if (WiFi.status() == WL_CONNECTED) {
           wifiConnected = true;
           Serial.println();
-          Serial.printf("[WiFi] Reconnect berhasil! IP: http://%s\n",
+          Serial.printf("[WiFi STA] OK → http://%s\n",
                         WiFi.localIP().toString().c_str());
           syncNTP();
-          setupWebServer();
           return;
       }
       delay(500);
       Serial.print(".");
   }
 
-  Serial.println("\n[WiFi] Reconnect gagal, coba lagi 1 menit.");
+  Serial.println("\n[WiFi STA] Reconnect gagal — pakai hotspot AP ESP32.");
 }
 
 // ============================================================
@@ -1440,12 +1483,27 @@ void setup() {
     // Init LittleFS
     littleFsReady = initLittleFS();
 
+    WiFi.mode(WIFI_AP_STA);
+    if (WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD)) {
+        softApOn = true;
+        Serial.printf("[WiFi AP] SSID=%s  → http://%s  (pass di source)\n",
+                      WIFI_AP_SSID, WiFi.softAPIP().toString().c_str());
+    } else {
+        Serial.println("[WiFi AP] ERROR: gagal start SoftAP");
+    }
+
     wifiConnected = connectWiFi();
     if (wifiConnected) {
         syncNTP();
-        setupWebServer();
-        Serial.printf("[WEB] Buka di browser: http://%s\n",
+        Serial.printf("[WiFi STA] router → http://%s\n",
                       WiFi.localIP().toString().c_str());
+    } else {
+        Serial.println("[WiFi STA] tidak ke router — WebUI tetap lewat AP di atas.");
+    }
+
+    setupWebServer();
+    if (g_serveHttp) {
+        Serial.println("[WEB] Akses lokal: sambungkan ke AP KernelSilo atau LAN STA.");
     }
 
     Serial.println("[SYSTEM] Setup selesai!\n");
@@ -1459,7 +1517,7 @@ void loop() {
   unsigned long nowMs = millis();  // ← pindah ke sini, paling atas
 
   actuatorService();
-  if (wifiConnected) server.handleClient();
+  if (g_serveHttp) server.handleClient();
 
   // Cek WiFi setiap 1 menit
   if (nowMs - lastWifiCheck >= WIFI_CHECK_INTERVAL) {
@@ -1484,17 +1542,20 @@ void loop() {
 
   Serial.println("--------------------------------");
   Serial.printf("Waktu : %s\n", g_timestamp.c_str());
-  Serial.printf("WiFi  : %s\n", wifiConnected ? "Connected" : "Disconnected");
+  Serial.printf("WiFi STA: %s", wifiConnected ? WiFi.localIP().toString().c_str() : "off");
+  if (softApOn)
+      Serial.printf("  | AP: http://%s", WiFi.softAPIP().toString().c_str());
+  Serial.println();
   Serial.printf("[S1] Temp: %.2f→%.2f°C  RH: %.2f→%.2f%%\n",
                 raw_temp1, g_temp1, raw_hum1, g_hum1);
   Serial.printf("[S2] Temp: %.2f→%.2f°C  RH: %.2f→%.2f%%\n",
                 raw_temp2, g_temp2, raw_hum2, g_hum2);
 
-  // Cek relay setiap interval
-  if (nowMs - lastRelayCheck >= RELAY_CHECK_MS) {
-      lastRelayCheck = nowMs;
-      updateActuatorFromHumidity();
-  }
+  // --- Mode auto (RH → aktuator): dinonaktifkan — aktifkan di updateActuatorFromHumidity (#if 1) ---
+  // if (nowMs - lastRelayCheck >= RELAY_CHECK_MS) {
+  //     lastRelayCheck = nowMs;
+  //     updateActuatorFromHumidity();
+  // }
 
   // Log pertama saat boot, lalu setiap 1 jam
   if (littleFsReady && !isnan(g_raw_temp1)) {
@@ -1515,7 +1576,7 @@ void loop() {
   unsigned long waitUntil = millis() + 5000;
   while (millis() < waitUntil) {
       actuatorService();
-      if (wifiConnected) server.handleClient();
+      if (g_serveHttp) server.handleClient();
       delay(10);
   }
 }
