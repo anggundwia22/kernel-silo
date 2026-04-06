@@ -1,0 +1,964 @@
+#include <SPIFFS.h>
+#include <Arduino.h>
+#include <DHT.h>
+#include <RTClib.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <time.h>
+
+// ============================================================
+//  KONFIGURASI
+// ============================================================
+const char* WIFI_SSID     = "SRS";
+const char* WIFI_PASSWORD = "SRS@2023";
+const int   WIFI_TIMEOUT  = 15;
+const char* NTP_SERVER    = "id.pool.ntp.org";
+const char* NTP_SERVER2   = "time.google.com";
+const char* NTP_SERVER3   = "time.cloudflare.com";
+const long  GMT_OFFSET    = 25200;
+const int   DAYLIGHT_OFF  = 0;
+
+// --- DHT21 ---
+#define DHT_PIN_1   4
+#define DHT_PIN_2   15
+#define DHT_TYPE    DHT21
+DHT dht1(DHT_PIN_1, DHT_TYPE);
+DHT dht2(DHT_PIN_2, DHT_TYPE);
+
+// --- RTC ---
+RTC_DS3231 rtc;
+
+// --- Relay ---
+#define RELAY_OPEN_PIN    26
+#define RELAY_CLOSE_PIN   27
+#define RELAY_ACTIVE_LOW  true
+
+#define LED_OPEN_PIN  25  // GPIO 25 → Relay ke-3 → LED
+
+// --- Threshold kelembaban ---
+#define HUM_OPEN_THRESHOLD   30.0f
+#define HUM_CLOSE_THRESHOLD  60.0f
+
+// --- Preferences (NVS) ---
+Preferences prefs;
+
+// --- Log SPIFFS ---
+#define LOG_FILE          "/silo_log.json"
+#define LOG_INTERVAL_MS   3600000UL  // 1 jam
+unsigned long lastLogTime = 0;
+bool spiffsReady = false;
+bool firstLogDone = false;
+
+// --- Web Server ---
+WebServer server(80);
+
+// --- Kalibrasi ---
+float TEMP1_OFFSET = 0.0;
+float HUM1_OFFSET  = 0.0;
+float TEMP2_OFFSET = 0.0;
+float HUM2_OFFSET  = 0.0;
+
+// --- Data sensor global ---
+float g_temp1 = 0, g_hum1 = 0;
+float g_temp2 = 0, g_hum2 = 0;
+float g_raw_temp1 = 0, g_raw_hum1 = 0;
+float g_raw_temp2 = 0, g_raw_hum2 = 0;
+String g_timestamp = "-";
+
+// --- Status relay ---
+bool   g_valve_open   = false;
+String g_valve_status = "CLOSED";
+
+// --- Interval relay ---
+unsigned long RELAY_CHECK_MS  = 300000UL;
+unsigned long lastRelayCheck  = 0;
+
+// --- WiFi ---
+bool wifiConnected = false;
+unsigned long lastWifiCheck = 0;
+#define WIFI_CHECK_INTERVAL 5000UL  // cek setiap 1 menit
+
+// ============================================================
+//  PREFERENCES — Simpan & Baca Kalibrasi ke NVS
+// ============================================================
+void loadCalibration() {
+    prefs.begin("calib", true); // read-only
+    TEMP1_OFFSET = prefs.getFloat("t1off", 0.0f);
+    HUM1_OFFSET  = prefs.getFloat("h1off", 0.0f);
+    TEMP2_OFFSET = prefs.getFloat("t2off", 0.0f);
+    HUM2_OFFSET  = prefs.getFloat("h2off", 0.0f);
+    prefs.end();
+
+    Serial.printf("[NVS] Kalibrasi dimuat → T1:%.1f H1:%.1f T2:%.1f H2:%.1f\n",
+                  TEMP1_OFFSET, HUM1_OFFSET, TEMP2_OFFSET, HUM2_OFFSET);
+}
+
+bool saveCalibrationToNVS() {
+    prefs.begin("calib", false); // read-write
+    prefs.putFloat("t1off", TEMP1_OFFSET);
+    prefs.putFloat("h1off", HUM1_OFFSET);
+    prefs.putFloat("t2off", TEMP2_OFFSET);
+    prefs.putFloat("h2off", HUM2_OFFSET);
+    prefs.end();
+
+    Serial.printf("[NVS] Kalibrasi disimpan → T1:%.1f H1:%.1f T2:%.1f H2:%.1f\n",
+                  TEMP1_OFFSET, HUM1_OFFSET, TEMP2_OFFSET, HUM2_OFFSET);
+    return true;
+}
+
+// ============================================================
+//  RELAY
+// ============================================================
+
+void clearLog();
+int countLogEntries();
+void openValve();
+void closeValve();
+
+void relayOn(uint8_t pin) {
+    digitalWrite(pin, RELAY_ACTIVE_LOW ? LOW : HIGH);
+}
+
+void relayOff(uint8_t pin) {
+    digitalWrite(pin, RELAY_ACTIVE_LOW ? HIGH : LOW);
+}
+
+bool writeLog(String event);
+
+void openValve() {
+  relayOff(RELAY_CLOSE_PIN);
+  delay(500);
+  relayOn(RELAY_OPEN_PIN);
+  delay(2000);
+  relayOff(RELAY_OPEN_PIN);
+  g_valve_open   = true;
+  g_valve_status = "OPEN";
+  digitalWrite(LED_OPEN_PIN, LOW);  // ← LED nyala
+  Serial.println("[RELAY] Valve DIBUKA");
+  // Log perubahan valve
+  if (spiffsReady) writeLog("VALVE_OPEN");
+}
+
+void closeValve() {
+  relayOff(RELAY_OPEN_PIN);
+  delay(500);
+  relayOn(RELAY_CLOSE_PIN);
+  delay(2000);
+  relayOff(RELAY_CLOSE_PIN);
+  g_valve_open   = false;
+  g_valve_status = "CLOSED";
+  digitalWrite(LED_OPEN_PIN, HIGH);   // ← LED mati
+  Serial.println("[RELAY] Valve DITUTUP");
+  // Log perubahan valve
+  if (spiffsReady) writeLog("VALVE_CLOSE");
+}
+
+void checkAndControlValve() {
+    float main_hum = g_hum1; // Sensor 1 sebagai utama
+
+    Serial.printf("[RELAY] Cek kelembaban Sensor 1 (utama): %.2f%%\n", main_hum);
+    Serial.printf("[RELAY] Sensor 2 (info): %.2f%%\n", g_hum2);
+
+    if (main_hum <= HUM_OPEN_THRESHOLD && !g_valve_open) {
+        Serial.println("[RELAY] Kelembaban rendah → Buka valve");
+        openValve();
+    } else if (main_hum >= HUM_CLOSE_THRESHOLD && g_valve_open) {
+        Serial.println("[RELAY] Kelembaban tinggi → Tutup valve");
+        closeValve();
+    } else {
+        Serial.printf("[RELAY] Tidak ada perubahan. Status: %s\n",
+                      g_valve_status.c_str());
+    }
+}
+
+// ============================================================
+//  HELPER
+// ============================================================
+float applyCalibration(float value, float offset) {
+    if (isnan(value)) return value;
+    return value + offset;
+}
+
+String getTimestamp() {
+    DateTime now = rtc.now();
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+             now.year(), now.month(), now.day(),
+             now.hour(), now.minute(), now.second());
+    return String(buf);
+}
+
+bool connectWiFi() {
+    Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    for (int i = 0; i < WIFI_TIMEOUT * 2; i++) {
+        if (WiFi.status() == WL_CONNECTED) {
+            Serial.println();
+            Serial.printf("[WiFi] Connected! IP: http://%s\n",
+                          WiFi.localIP().toString().c_str());
+            return true;
+        }
+        delay(500);
+        Serial.print(".");
+    }
+    Serial.println("\n[WiFi] Timeout!");
+    return false;
+}
+
+bool syncNTP() {
+    configTime(GMT_OFFSET, DAYLIGHT_OFF, NTP_SERVER, NTP_SERVER2, NTP_SERVER3);
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo, 10000)) {
+        Serial.println("[NTP] Gagal sync! Pakai waktu RTC.");
+        return false;
+    }
+    rtc.adjust(DateTime(
+        timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+        timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec
+    ));
+    Serial.printf("[NTP] Sync OK: %04d-%02d-%02d %02d:%02d:%02d\n",
+                  timeinfo.tm_year+1900, timeinfo.tm_mon+1, timeinfo.tm_mday,
+                  timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+    return true;
+}
+
+// ============================================================
+//  HTML PAGE
+// ============================================================
+const char HTML_PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kernel Silo Monitor</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: Arial, sans-serif; background: #1a1a2e; color: #eee; padding: 16px; }
+    h1 { text-align: center; color: #e94560; margin-bottom: 4px; font-size: 20px; }
+    .subtitle { text-align: center; color: #aaa; font-size: 12px; margin-bottom: 16px; }
+    .card { background: #16213e; border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+    .card h2 { color: #0f3460; background: #e94560; padding: 6px 12px;
+               border-radius: 8px; font-size: 14px; margin-bottom: 12px; }
+    .row { display: flex; justify-content: space-between; margin-bottom: 8px; }
+    .label { color: #aaa; font-size: 13px; }
+    .value { font-weight: bold; color: #fff; font-size: 13px; }
+    .value.ok { color: #4ecca3; }
+    .value.warn { color: #f5a623; }
+    .divider { border: none; border-top: 1px solid #0f3460; margin: 8px 0; }
+    .form-group { margin-bottom: 10px; }
+    .form-group label { display: block; color: #aaa; font-size: 12px; margin-bottom: 4px; }
+    .form-group input { width: 100%; padding: 8px; border-radius: 6px;
+                        border: 1px solid #0f3460; background: #0f3460;
+                        color: #fff; font-size: 14px; text-align: center; }
+    .btn { width: 100%; padding: 12px; background: #e94560; color: white;
+           border: none; border-radius: 8px; font-size: 15px;
+           cursor: pointer; margin-top: 4px; }
+    .btn:active { background: #c73652; }
+    .alert { padding: 10px; border-radius: 8px; text-align: center;
+             font-size: 13px; margin-top: 8px; display: none; }
+    .alert.success { background: #1a472a; color: #4ecca3; display: block; }
+    .alert.error   { background: #4a1a1a; color: #e94560; display: block; }
+    .timestamp { text-align: center; color: #555; font-size: 11px; margin-top: 8px; }
+    .loading-overlay { display: none; position: fixed; top: 0; left: 0;
+      width: 100%; height: 100%; background: rgba(0,0,0,0.6);
+      z-index: 999; justify-content: center; align-items: center; flex-direction: column; }
+    .loading-overlay.active { display: flex; }
+    .spinner { width: 48px; height: 48px; border: 5px solid #0f3460;
+      border-top: 5px solid #e94560; border-radius: 50%;
+      animation: spin 0.8s linear infinite; }
+    .loading-text { color: #fff; margin-top: 12px; font-size: 14px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+
+  <!-- Loading Overlay -->
+  <div class="loading-overlay" id="loading">
+    <div class="spinner"></div>
+    <p class="loading-text" id="loading_text">Memproses...</p>
+  </div>
+
+  <h1>🌾 Kernel Silo Monitor</h1>
+  <p class="subtitle">Palm Kernel Moisture Control System</p>
+
+  <!-- Warning WiFi Terputus -->
+  <div class="card" id="wifi_card" style="display:none; background:#4a1a1a;">
+    <div style="text-align:center; color:#e94560; font-size:13px;">
+      ⚠️ Koneksi ke ESP32 terputus! Halaman tidak terupdate.
+    </div>
+  </div>
+
+  <!-- Card Sensor 1 -->
+  <div class="card">
+    <h2>📡 Sensor 1 — Utama (GPIO 4)</h2>
+    <div class="row">
+      <span class="label">Suhu</span>
+      <span class="value ok" id="temp1_cal">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Kelembaban</span>
+      <span class="value ok" id="hum1_cal">-</span>
+    </div>
+  </div>
+
+  <!-- Card Sensor 2 -->
+  <div class="card">
+    <h2>📡 Sensor 2 — Info (GPIO 15)</h2>
+    <div class="row">
+      <span class="label">Suhu</span>
+      <span class="value ok" id="temp2_cal">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Kelembaban</span>
+      <span class="value ok" id="hum2_cal">-</span>
+    </div>
+  </div>
+
+  <!-- Card Valve -->
+  <div class="card">
+    <h2>🔧 Pneumatic Valve</h2>
+    <div class="row">
+      <span class="label">Status Valve</span>
+      <span class="value" id="valve_status">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Kelembaban Sensor 1</span>
+      <span class="value" id="avg_hum">-</span>
+    </div>
+    <div class="row">
+      <span class="label">Buka jika RH</span>
+      <span class="value" style="color:#aaa;">≤ 30%</span>
+    </div>
+    <div class="row">
+      <span class="label">Tutup jika RH</span>
+      <span class="value" style="color:#aaa;">≥ 60%</span>
+    </div>
+    <hr class="divider">
+
+    <!-- Kontrol Manual -->
+    <b style="color:#e94560; font-size:13px;">🖐 Kontrol Manual</b>
+    <p style="color:#aaa; font-size:11px; margin:4px 0 8px 0;">
+      Override otomatis — gunakan saat sensor error
+    </p>
+    <div style="display:flex; gap:8px; margin-bottom:8px;">
+      <button onclick="manualValve('open')"
+        style="flex:1; padding:12px; background:#1a472a; color:#4ecca3;
+               border:none; border-radius:8px; font-size:14px; cursor:pointer;">
+        🟢 Buka Manual
+      </button>
+      <button onclick="manualValve('close')"
+        style="flex:1; padding:12px; background:#4a1a1a; color:#e94560;
+               border:none; border-radius:8px; font-size:14px; cursor:pointer;">
+        🔴 Tutup Manual
+      </button>
+    </div>
+    <div id="valve_alert" class="alert"></div>
+
+    <hr class="divider">
+    <div class="row">
+      <span class="label">Interval Cek</span>
+      <span class="value ok" id="relay_interval">-</span>
+    </div>
+    <div style="margin-top:12px;">
+      <b style="color:#e94560; font-size:13px;">⏱ Ubah Interval Cek</b>
+      <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
+        <button onclick="setInterval_ms(10000)"  class="btn" style="flex:1; padding:8px; font-size:12px;">10 detik</button>
+        <button onclick="setInterval_ms(30000)"  class="btn" style="flex:1; padding:8px; font-size:12px;">30 detik</button>
+        <button onclick="setInterval_ms(60000)"  class="btn" style="flex:1; padding:8px; font-size:12px;">1 menit</button>
+        <button onclick="setInterval_ms(300000)" class="btn" style="flex:1; padding:8px; font-size:12px;">5 menit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Card Kalibrasi -->
+  <div class="card">
+    <h2>⚙️ Setting Kalibrasi</h2>
+    <p style="color:#aaa; font-size:12px; margin-bottom:12px;">
+      Offset = Nilai Referensi - Nilai Sensor<br>
+      Contoh: ref=28.0, sensor=28.5 → offset=-0.5
+    </p>
+
+    <b style="color:#e94560; font-size:13px;">Sensor 1</b>
+    <div style="display:flex; gap:8px; margin-top:8px; margin-bottom:12px;">
+      <div class="form-group" style="flex:1">
+        <label>Offset Suhu (°C)</label>
+        <div style="display:flex; gap:4px;">
+          <button onclick="adjustValue('t1off',-0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">−</button>
+          <input type="text" id="t1off" placeholder="0.0">
+          <button onclick="adjustValue('t1off', 0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">+</button>
+        </div>
+      </div>
+      <div class="form-group" style="flex:1">
+        <label>Offset RH (%)</label>
+        <div style="display:flex; gap:4px;">
+          <button onclick="adjustValue('h1off',-0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">−</button>
+          <input type="text" id="h1off" placeholder="0.0">
+          <button onclick="adjustValue('h1off', 0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">+</button>
+        </div>
+      </div>
+    </div>
+
+    <b style="color:#e94560; font-size:13px;">Sensor 2</b>
+    <div style="display:flex; gap:8px; margin-top:8px; margin-bottom:12px;">
+      <div class="form-group" style="flex:1">
+        <label>Offset Suhu (°C)</label>
+        <div style="display:flex; gap:4px;">
+          <button onclick="adjustValue('t2off',-0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">−</button>
+          <input type="text" id="t2off" placeholder="0.0">
+          <button onclick="adjustValue('t2off', 0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">+</button>
+        </div>
+      </div>
+      <div class="form-group" style="flex:1">
+        <label>Offset RH (%)</label>
+        <div style="display:flex; gap:4px;">
+          <button onclick="adjustValue('h2off',-0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">−</button>
+          <input type="text" id="h2off" placeholder="0.0">
+          <button onclick="adjustValue('h2off', 0.1)" style="padding:8px 12px; background:#0f3460; color:#fff; border:none; border-radius:6px; font-size:16px; cursor:pointer;">+</button>
+        </div>
+      </div>
+    </div>
+
+    <button class="btn" onclick="saveCalibration()">💾 Simpan Kalibrasi</button>
+    <div id="alert" class="alert"></div>
+  </div>
+
+  <!-- Card Log Data -->
+<div class="card">
+  <h2>📊 Log Data Sensor</h2>
+  <div class="row">
+    <span class="label">Total Entri</span>
+    <span class="value ok" id="log_entries">-</span>
+  </div>
+  <div class="row">
+    <span class="label">Storage Terpakai</span>
+    <span class="value" id="log_used">-</span>
+  </div>
+  <div class="row">
+    <span class="label">Storage Tersisa</span>
+    <span class="value ok" id="log_free">-</span>
+  </div>
+  <hr class="divider">
+  <div style="display:flex; gap:8px; margin-top:8px;">
+    <a href="/log/download" style="flex:2; text-decoration:none;">
+      <button class="btn" style="width:100%;">
+        ⬇️ Download Log
+      </button>
+    </a>
+    <button onclick="clearLogData()" class="btn"
+      style="flex:1; background:#4a1a1a; color:#e94560;">
+      🗑 Hapus
+    </button>
+  </div>
+  <div id="log_alert" class="alert"></div>
+</div>
+
+  <p class="timestamp" id="ts">Update terakhir: -</p>
+
+  <script>
+    function showLoading(text = 'Memproses...') {
+      document.getElementById('loading_text').textContent = text;
+      document.getElementById('loading').classList.add('active');
+    }
+    function hideLoading() {
+      document.getElementById('loading').classList.remove('active');
+    }
+
+    function fetchData() {
+  fetch('/data')
+    .then(r => r.json())
+    .then(d => {
+    document.getElementById('wifi_card').style.display = 'none'; 
+      document.getElementById('temp1_cal').textContent = d.temp1_cal + ' °C';
+      document.getElementById('hum1_cal').textContent  = d.hum1_cal  + ' %';
+      document.getElementById('temp2_cal').textContent = d.temp2_cal + ' °C';
+      document.getElementById('hum2_cal').textContent  = d.hum2_cal  + ' %';
+      document.getElementById('ts').textContent = 'Update terakhir: ' + d.timestamp;
+
+      if (document.activeElement.id !== 't1off') document.getElementById('t1off').value = d.t1off;
+      if (document.activeElement.id !== 'h1off') document.getElementById('h1off').value = d.h1off;
+      if (document.activeElement.id !== 't2off') document.getElementById('t2off').value = d.t2off;
+      if (document.activeElement.id !== 'h2off') document.getElementById('h2off').value = d.h2off;
+
+      const valveEl = document.getElementById('valve_status');
+      valveEl.textContent = d.valve_open ? '🟢 TERBUKA' : '🔴 TERTUTUP';
+      valveEl.style.color = d.valve_open ? '#4ecca3' : '#e94560';
+      document.getElementById('avg_hum').textContent = d.avg_hum + ' %';
+
+      const ms = d.relay_interval_ms;
+      document.getElementById('relay_interval').textContent = ms >= 60000
+        ? (ms/60000).toFixed(1) + ' menit'
+        : (ms/1000) + ' detik';
+
+      fetchLogInfo();   // ← DI SINI yang benar ✅
+    })
+    .catch(() => {
+      document.getElementById('ts').textContent = 'Gagal koneksi ke ESP32';
+      document.getElementById('wifi_card').style.display = 'block';
+    });
+}
+
+    function clearLogData() {
+  if (!confirm('Yakin hapus semua log?')) return;
+  showLoading('Menghapus log...');
+  fetch('/log/clear')
+    .then(r => r.json())
+    .then(d => {
+      hideLoading();
+      const alert = document.getElementById('log_alert');
+      alert.className = 'alert success';
+      alert.textContent = '✅ Log berhasil dihapus!';
+      setTimeout(() => alert.style.display = 'none', 3000);
+      fetchLogInfo();
+    })
+    .catch(() => { hideLoading(); });
+}
+
+function fetchLogInfo() {
+  fetch('/log/info')
+    .then(r => r.json())
+    .then(d => {
+      document.getElementById('log_entries').textContent = d.entries + ' data';
+      document.getElementById('log_used').textContent   = d.used_kb + ' KB';
+      document.getElementById('log_free').textContent   = d.free_kb + ' KB';
+    });
+}
+
+    function adjustValue(id, delta) {
+      const input = document.getElementById(id);
+      const current = parseFloat(input.value) || 0;
+      input.value = (current + delta).toFixed(1);
+    }
+
+    function saveCalibration() {
+      const t1 = parseFloat(document.getElementById('t1off').value);
+      const h1 = parseFloat(document.getElementById('h1off').value);
+      const t2 = parseFloat(document.getElementById('t2off').value);
+      const h2 = parseFloat(document.getElementById('h2off').value);
+
+      if (isNaN(t1) || isNaN(h1) || isNaN(t2) || isNaN(h2)) {
+        const alert = document.getElementById('alert');
+        alert.className = 'alert error';
+        alert.textContent = '❌ Input tidak valid!';
+        setTimeout(() => alert.style.display = 'none', 3000);
+        return;
+      }
+
+      showLoading('Menyimpan kalibrasi...');
+      fetch(`/calibrate?t1=${t1}&h1=${h1}&t2=${t2}&h2=${h2}`)
+        .then(r => r.json())
+        .then(d => {
+          hideLoading();
+          const alert = document.getElementById('alert');
+          alert.className = 'alert ' + (d.success ? 'success' : 'error');
+          alert.textContent = d.success
+            ? `✅ Kalibrasi disimpan! T1:${t1} H1:${h1} T2:${t2} H2:${h2}`
+            : '❌ Gagal menyimpan!';
+          setTimeout(() => alert.style.display = 'none', 4000);
+        })
+        .catch(() => {
+          hideLoading();
+          const alert = document.getElementById('alert');
+          alert.className = 'alert error';
+          alert.textContent = '❌ Koneksi ke ESP32 gagal!';
+          setTimeout(() => alert.style.display = 'none', 3000);
+        });
+    }
+
+    function setInterval_ms(ms) {
+      showLoading('Mengubah interval...');
+      fetch('/setinterval?ms=' + ms)
+        .then(r => r.json())
+        .then(d => {
+          hideLoading();
+          const alert = document.getElementById('alert');
+          alert.className = 'alert success';
+          alert.textContent = '✅ Interval diubah ke ' + (ms >= 60000
+            ? (ms/60000).toFixed(1) + ' menit'
+            : (ms/1000) + ' detik');
+          setTimeout(() => alert.style.display = 'none', 3000);
+        })
+        .catch(() => { hideLoading(); });
+    }
+
+    function manualValve(action) {
+      showLoading(action === 'open' ? '🟢 Membuka valve...' : '🔴 Menutup valve...');
+      fetch('/valve/' + action)
+        .then(r => r.json())
+        .then(d => {
+          hideLoading();
+          const alert = document.getElementById('valve_alert');
+          alert.className = 'alert success';
+          alert.textContent = action === 'open'
+            ? '✅ Valve dibuka secara manual!'
+            : '✅ Valve ditutup secara manual!';
+          setTimeout(() => alert.style.display = 'none', 3000);
+        })
+        .catch(() => {
+          hideLoading();
+          const alert = document.getElementById('valve_alert');
+          alert.className = 'alert error';
+          alert.textContent = '❌ Gagal kontrol valve!';
+          setTimeout(() => alert.style.display = 'none', 3000);
+        });
+    }
+
+    fetchData();
+    setInterval(fetchData, 5000);
+    fetchLogInfo();
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// ============================================================
+//  WEB SERVER
+// ============================================================
+// Forward declarations
+void clearLog();
+int countLogEntries();
+bool writeLog(String event);  // ← hapus default di sini
+void openValve();    // ← tambah ini
+void closeValve();   // ← tambah ini
+
+void setupWebServer() {
+    server.on("/", HTTP_GET, []() {
+        server.send(200, "text/html", HTML_PAGE);
+    });
+
+    server.on("/data", HTTP_GET, []() {
+        JsonDocument doc;
+        doc["timestamp"]       = g_timestamp;
+        doc["temp1_cal"]       = serialized(String(g_temp1, 2));
+        doc["hum1_cal"]        = serialized(String(g_hum1, 2));
+        doc["temp2_cal"]       = serialized(String(g_temp2, 2));
+        doc["hum2_cal"]        = serialized(String(g_hum2, 2));
+        doc["valve_status"]    = g_valve_status;
+        doc["valve_open"]      = g_valve_open;
+        doc["avg_hum"]         = serialized(String(g_hum1, 2));
+        doc["t1off"]           = TEMP1_OFFSET;
+        doc["h1off"]           = HUM1_OFFSET;
+        doc["t2off"]           = TEMP2_OFFSET;
+        doc["h2off"]           = HUM2_OFFSET;
+        doc["relay_interval_ms"]  = RELAY_CHECK_MS;
+        doc["relay_interval_min"] = serialized(String(RELAY_CHECK_MS / 60000.0f, 1));
+        String json;
+        serializeJson(doc, json);
+        server.send(200, "application/json", json);
+    });
+
+    server.on("/calibrate", HTTP_GET, []() {
+        if (server.hasArg("t1")) TEMP1_OFFSET = server.arg("t1").toFloat();
+        if (server.hasArg("h1")) HUM1_OFFSET  = server.arg("h1").toFloat();
+        if (server.hasArg("t2")) TEMP2_OFFSET = server.arg("t2").toFloat();
+        if (server.hasArg("h2")) HUM2_OFFSET  = server.arg("h2").toFloat();
+        bool saved = saveCalibrationToNVS();
+        Serial.printf("[CAL] Offset baru → T1:%.1f H1:%.1f T2:%.1f H2:%.1f\n",
+                      TEMP1_OFFSET, HUM1_OFFSET, TEMP2_OFFSET, HUM2_OFFSET);
+        server.send(200, "application/json",
+                    saved ? "{\"success\":true}" : "{\"success\":false}");
+    });
+
+    server.on("/setinterval", HTTP_GET, []() {
+        if (server.hasArg("ms")) {
+            RELAY_CHECK_MS = server.arg("ms").toInt();
+            Serial.printf("[INTERVAL] Diubah → %lu ms\n", RELAY_CHECK_MS);
+        }
+        JsonDocument doc;
+        doc["success"]      = true;
+        doc["interval_ms"]  = RELAY_CHECK_MS;
+        String json;
+        serializeJson(doc, json);
+        server.send(200, "application/json", json);
+    });
+
+    server.on("/valve/open", HTTP_GET, []() {
+        openValve();
+        Serial.println("[MANUAL] Valve dibuka manual!");
+        server.send(200, "application/json", "{\"success\":true,\"status\":\"OPEN\"}");
+    });
+
+    server.on("/valve/close", HTTP_GET, []() {
+        closeValve();
+        Serial.println("[MANUAL] Valve ditutup manual!");
+        server.send(200, "application/json", "{\"success\":true,\"status\":\"CLOSED\"}");
+    });
+
+    // Download log sebagai file JSON
+server.on("/log/download", HTTP_GET, []() {
+    File file = SPIFFS.open(LOG_FILE, FILE_READ);
+    if (!file) {
+        server.send(404, "text/plain", "Log kosong, belum ada data.");
+        return;
+    }
+    server.sendHeader("Content-Disposition",
+                      "attachment; filename=silo_log.json");
+    server.streamFile(file, "application/json");
+    file.close();
+    Serial.println("[WEB] Log didownload!");
+});
+
+// Lihat log langsung di browser
+server.on("/log/view", HTTP_GET, []() {
+    File file = SPIFFS.open(LOG_FILE, FILE_READ);
+    if (!file) {
+        server.send(200, "text/plain", "Log kosong.");
+        return;
+    }
+    server.streamFile(file, "text/plain");
+    file.close();
+});
+
+// Hapus log
+server.on("/log/clear", HTTP_GET, []() {
+    clearLog();
+    server.send(200, "application/json", "{\"success\":true}");
+    Serial.println("[WEB] Log dihapus via web!");
+});
+
+// Info storage
+server.on("/log/info", HTTP_GET, []() {
+    JsonDocument doc;
+    doc["total_kb"]   = SPIFFS.totalBytes() / 1024;
+    doc["used_kb"]    = SPIFFS.usedBytes() / 1024;
+    doc["free_kb"]    = (SPIFFS.totalBytes() - SPIFFS.usedBytes()) / 1024;
+    doc["entries"]    = countLogEntries();
+    String json;
+    serializeJson(doc, json);
+    server.send(200, "application/json", json);
+});
+
+    // Handle favicon — cegah error 'handler not found'
+server.on("/favicon.ico", HTTP_GET, []() {
+  server.send(204, "text/plain", "");
+});
+
+// Handle semua request yang tidak dikenal
+server.onNotFound([]() {
+  server.send(404, "text/plain", "Not found");
+});
+
+server.begin();
+    Serial.println("[WEB] Server started!");
+}
+
+// Init SPIFFS
+bool initSPIFFS() {
+    if (!SPIFFS.begin(true)) {
+        Serial.println("[SPIFFS] ERROR: Gagal mount!");
+        return false;
+    }
+    Serial.printf("[SPIFFS] OK. Total: %d KB, Used: %d KB\n",
+                  SPIFFS.totalBytes() / 1024,
+                  SPIFFS.usedBytes() / 1024);
+    return true;
+}
+
+// Tulis log ke SPIFFS
+bool writeLog(String event = "SCHEDULED") {
+  File file = SPIFFS.open(LOG_FILE, FILE_APPEND);
+  if (!file) {
+      Serial.println("[SPIFFS] ERROR: Gagal buka file log!");
+      return false;
+  }
+
+  JsonDocument doc;
+  doc["Time"]  = g_timestamp;
+  doc["Event"] = event;
+  doc["T1"]    = serialized(String(g_temp1, 2));
+  doc["H1"]    = serialized(String(g_hum1, 2));
+  doc["T2"]    = serialized(String(g_temp2, 2));
+  doc["H2"]    = serialized(String(g_hum2, 2));
+  doc["valve"] = g_valve_status;
+
+  String line;
+  serializeJson(doc, line);
+  file.println(line);
+  file.close();
+
+  Serial.println("[SPIFFS] Log [" + event + "]: " + line);
+  return true;
+}
+
+// Hapus log
+void clearLog() {
+    if (SPIFFS.exists(LOG_FILE)) {
+        SPIFFS.remove(LOG_FILE);
+        Serial.println("[SPIFFS] Log dihapus!");
+    }
+}
+
+// Hitung jumlah baris log
+int countLogEntries() {
+    File file = SPIFFS.open(LOG_FILE, FILE_READ);
+    if (!file) return 0;
+    int count = 0;
+    while (file.available()) {
+        file.readStringUntil('\n');
+        count++;
+    }
+    file.close();
+    return count;
+}
+
+void checkWiFi() {
+  if (WiFi.status() == WL_CONNECTED) {
+      if (!wifiConnected) {
+          // WiFi baru tersambung kembali
+          wifiConnected = true;
+          Serial.printf("[WiFi] Tersambung kembali! IP: http://%s\n",
+                        WiFi.localIP().toString().c_str());
+          syncNTP();
+          setupWebServer();
+      }
+      return;
+  }
+
+  // WiFi terputus
+  if (wifiConnected) {
+      wifiConnected = false;
+      Serial.println("[WiFi] ⚠️ TERPUTUS! Mencoba reconnect...");
+  }
+
+  // Coba reconnect
+  Serial.print("[WiFi] Reconnecting");
+  WiFi.disconnect();
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  for (int i = 0; i < 20; i++) {
+      if (WiFi.status() == WL_CONNECTED) {
+          wifiConnected = true;
+          Serial.println();
+          Serial.printf("[WiFi] Reconnect berhasil! IP: http://%s\n",
+                        WiFi.localIP().toString().c_str());
+          syncNTP();
+          setupWebServer();
+          return;
+      }
+      delay(500);
+      Serial.print(".");
+  }
+
+  Serial.println("\n[WiFi] Reconnect gagal, coba lagi 1 menit.");
+}
+
+// ============================================================
+//  SETUP
+// ============================================================
+void setup() {
+    Serial.begin(115200);
+    delay(1000);
+    Serial.println("================================");
+    Serial.println("  Kernel Silo Monitor + WebUI");
+    Serial.println("================================");
+
+    dht1.begin();
+    Serial.println("[DHT21-1] Initialized GPIO 4");
+    dht2.begin();
+    Serial.println("[DHT21-2] Initialized GPIO 15");
+
+    pinMode(RELAY_OPEN_PIN,  OUTPUT);
+    pinMode(RELAY_CLOSE_PIN, OUTPUT);
+    relayOff(RELAY_OPEN_PIN);
+    relayOff(RELAY_CLOSE_PIN);
+    pinMode(LED_OPEN_PIN, OUTPUT);
+    digitalWrite(LED_OPEN_PIN, HIGH);  // Pastikan mati saat boot
+    Serial.println("[LED] Initialized GPIO 25");
+    Serial.println("[RELAY] Initialized GPIO 26 & 27");
+
+    Wire.begin();
+    if (!rtc.begin()) {
+        Serial.println("[RTC] ERROR: tidak ditemukan!");
+        while (1) delay(100);
+    }
+    if (rtc.lostPower()) {
+        rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    }
+    Serial.println("[RTC] Initialized");
+
+    // Load kalibrasi dari NVS
+    loadCalibration();
+
+    // Init SPIFFS
+    spiffsReady = initSPIFFS();
+
+    wifiConnected = connectWiFi();
+    if (wifiConnected) {
+        syncNTP();
+        setupWebServer();
+        Serial.printf("[WEB] Buka di browser: http://%s\n",
+                      WiFi.localIP().toString().c_str());
+    }
+
+    Serial.println("[SYSTEM] Setup selesai!\n");
+    delay(1000);
+}
+
+// ============================================================
+//  LOOP
+// ============================================================
+void loop() {
+  unsigned long nowMs = millis();  // ← pindah ke sini, paling atas
+
+  if (wifiConnected) server.handleClient();
+
+  // Cek WiFi setiap 1 menit
+  if (nowMs - lastWifiCheck >= WIFI_CHECK_INTERVAL) {
+      lastWifiCheck = nowMs;
+      checkWiFi();
+  }
+
+  float raw_temp1 = dht1.readTemperature();
+  float raw_hum1  = dht1.readHumidity();
+  float raw_temp2 = dht2.readTemperature();
+  float raw_hum2  = dht2.readHumidity();
+
+  g_raw_temp1 = raw_temp1;
+  g_raw_hum1  = raw_hum1;
+  g_raw_temp2 = raw_temp2;
+  g_raw_hum2  = raw_hum2;
+  g_temp1     = applyCalibration(raw_temp1, TEMP1_OFFSET);
+  g_hum1      = applyCalibration(raw_hum1,  HUM1_OFFSET);
+  g_temp2     = applyCalibration(raw_temp2, TEMP2_OFFSET);
+  g_hum2      = applyCalibration(raw_hum2,  HUM2_OFFSET);
+  g_timestamp = getTimestamp();
+
+  Serial.println("--------------------------------");
+  Serial.printf("Waktu : %s\n", g_timestamp.c_str());
+  Serial.printf("WiFi  : %s\n", wifiConnected ? "Connected" : "Disconnected");
+  Serial.printf("[S1] Temp: %.2f→%.2f°C  RH: %.2f→%.2f%%\n",
+                raw_temp1, g_temp1, raw_hum1, g_hum1);
+  Serial.printf("[S2] Temp: %.2f→%.2f°C  RH: %.2f→%.2f%%\n",
+                raw_temp2, g_temp2, raw_hum2, g_hum2);
+
+  // Cek relay setiap interval
+  if (nowMs - lastRelayCheck >= RELAY_CHECK_MS) {
+      lastRelayCheck = nowMs;
+      checkAndControlValve();
+  }
+
+  // Log pertama saat boot, lalu setiap 1 jam
+  if (spiffsReady && !isnan(g_raw_temp1)) {
+      if (!firstLogDone) {
+          writeLog();
+          lastLogTime  = nowMs;
+          firstLogDone = true;
+          Serial.println("[SPIFFS] Log pertama saat boot tersimpan!");
+      } else if (nowMs - lastLogTime >= LOG_INTERVAL_MS) {
+          lastLogTime = nowMs;
+          writeLog();
+      }
+  }
+
+  Serial.println("--------------------------------\n");
+
+  // Non-blocking delay
+  unsigned long waitUntil = millis() + 5000;
+  while (millis() < waitUntil) {
+      if (wifiConnected) server.handleClient();
+      delay(10);
+  }
+}
