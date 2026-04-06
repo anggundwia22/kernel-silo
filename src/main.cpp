@@ -31,12 +31,14 @@ DHT dht2(DHT_PIN_2, DHT_TYPE);
 // --- RTC ---
 RTC_DS3231 rtc;
 
-// --- Relay ---
-#define RELAY_OPEN_PIN    26
-#define RELAY_CLOSE_PIN   27
-#define RELAY_ACTIVE_LOW  true
+// --- Relay (pasangan +/- per arah aktuator) ---
+#define RELAY_OPEN_PLUS_PIN     27
+#define RELAY_OPEN_MINUS_PIN    26
+#define RELAY_CLOSE_PLUS_PIN    25
+#define RELAY_CLOSE_MINUS_PIN   33
+#define RELAY_ACTIVE_LOW        true
 
-#define LED_OPEN_PIN  25  // GPIO 25 → Relay ke-3 → LED
+#define LED_OPEN_PIN  32
 
 // --- Threshold kelembaban ---
 #define HUM_OPEN_THRESHOLD   30.0f
@@ -126,31 +128,43 @@ void relayOff(uint8_t pin) {
     digitalWrite(pin, RELAY_ACTIVE_LOW ? HIGH : LOW);
 }
 
+/** Semua koil relay valve off (aman saat boot / antar siklus). */
+void valveRelaysIdle() {
+    relayOff(RELAY_OPEN_PLUS_PIN);
+    relayOff(RELAY_OPEN_MINUS_PIN);
+    relayOff(RELAY_CLOSE_PLUS_PIN);
+    relayOff(RELAY_CLOSE_MINUS_PIN);
+}
+
 bool writeLog(String event);
 
 void openValve() {
-  relayOff(RELAY_CLOSE_PIN);
+  valveRelaysIdle();
   delay(500);
-  relayOn(RELAY_OPEN_PIN);
+  relayOn(RELAY_OPEN_PLUS_PIN);
+  relayOn(RELAY_OPEN_MINUS_PIN);
   delay(2000);
-  relayOff(RELAY_OPEN_PIN);
+  relayOff(RELAY_OPEN_PLUS_PIN);
+  relayOff(RELAY_OPEN_MINUS_PIN);
   g_valve_open   = true;
   g_valve_status = "OPEN";
-  digitalWrite(LED_OPEN_PIN, LOW);  // ← LED nyala
+  digitalWrite(LED_OPEN_PIN, LOW);  // LED nyala (active-low ke ground)
   Serial.println("[RELAY] Valve DIBUKA");
   // Log perubahan valve
   if (spiffsReady) writeLog("VALVE_OPEN");
 }
 
 void closeValve() {
-  relayOff(RELAY_OPEN_PIN);
+  valveRelaysIdle();
   delay(500);
-  relayOn(RELAY_CLOSE_PIN);
+  relayOn(RELAY_CLOSE_PLUS_PIN);
+  relayOn(RELAY_CLOSE_MINUS_PIN);
   delay(2000);
-  relayOff(RELAY_CLOSE_PIN);
+  relayOff(RELAY_CLOSE_PLUS_PIN);
+  relayOff(RELAY_CLOSE_MINUS_PIN);
   g_valve_open   = false;
   g_valve_status = "CLOSED";
-  digitalWrite(LED_OPEN_PIN, HIGH);   // ← LED mati
+  digitalWrite(LED_OPEN_PIN, HIGH);   // LED mati
   Serial.println("[RELAY] Valve DITUTUP");
   // Log perubahan valve
   if (spiffsReady) writeLog("VALVE_CLOSE");
@@ -860,14 +874,15 @@ void setup() {
     dht2.begin();
     Serial.println("[DHT21-2] Initialized GPIO 15");
 
-    pinMode(RELAY_OPEN_PIN,  OUTPUT);
-    pinMode(RELAY_CLOSE_PIN, OUTPUT);
-    relayOff(RELAY_OPEN_PIN);
-    relayOff(RELAY_CLOSE_PIN);
+    pinMode(RELAY_OPEN_PLUS_PIN,  OUTPUT);
+    pinMode(RELAY_OPEN_MINUS_PIN, OUTPUT);
+    pinMode(RELAY_CLOSE_PLUS_PIN, OUTPUT);
+    pinMode(RELAY_CLOSE_MINUS_PIN, OUTPUT);
+    valveRelaysIdle();
     pinMode(LED_OPEN_PIN, OUTPUT);
     digitalWrite(LED_OPEN_PIN, HIGH);  // Pastikan mati saat boot
-    Serial.println("[LED] Initialized GPIO 25");
-    Serial.println("[RELAY] Initialized GPIO 26 & 27");
+    Serial.println("[LED] Initialized GPIO 32");
+    Serial.println("[RELAY] Open 27/26, Close 25/33 (active-low)");
 
     Wire.begin();
     if (!rtc.begin()) {
