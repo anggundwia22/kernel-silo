@@ -272,6 +272,15 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
            border: none; border-radius: 8px; font-size: 15px;
            cursor: pointer; margin-top: 4px; }
     .btn:active { background: #c73652; }
+    /* Sama gaya ukuran/warna seperti .btn, untuk ketik angka (bukan type=number → hindari scroll mouse mengubah nilai) */
+    .interval-input {
+      width: 100%; padding: 12px; background: #e94560; color: white;
+      border: none; border-radius: 8px; font-size: 15px;
+      cursor: text; margin-top: 4px; text-align: center;
+      box-sizing: border-box;
+    }
+    .interval-input::placeholder { color: rgba(255,255,255,0.65); }
+    .interval-input:focus { outline: 2px solid #fff; outline-offset: 2px; }
     .alert { padding: 10px; border-radius: 8px; text-align: center;
              font-size: 13px; margin-top: 8px; display: none; }
     .alert.success { background: #1a472a; color: #4ecca3; display: block; }
@@ -379,12 +388,20 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
     </div>
     <div style="margin-top:12px;">
       <b style="color:#e94560; font-size:13px;">⏱ Ubah Interval Cek</b>
-      <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
-        <button onclick="setInterval_ms(10000)"  class="btn" style="flex:1; padding:8px; font-size:12px;">10 detik</button>
-        <button onclick="setInterval_ms(30000)"  class="btn" style="flex:1; padding:8px; font-size:12px;">30 detik</button>
-        <button onclick="setInterval_ms(60000)"  class="btn" style="flex:1; padding:8px; font-size:12px;">1 menit</button>
-        <button onclick="setInterval_ms(300000)" class="btn" style="flex:1; padding:8px; font-size:12px;">5 menit</button>
+      <p style="color:#aaa; font-size:11px; margin:8px 0 8px 0;">
+        Isi interval dalam <b>detik</b> (5–86400), lalu klik Terapkan atau tekan Enter.
+      </p>
+      <div class="form-group" style="margin-bottom:0;">
+        <label>Interval (detik)</label>
+        <input type="text" inputmode="numeric" id="relay_interval_input" autocomplete="off"
+          placeholder="contoh: 300"
+          class="interval-input"
+          onfocus="relayIntervalEditing=true"
+          onblur="relayIntervalEditing=false"
+          onkeydown="if(event.key==='Enter')applyCustomInterval();">
+        <button type="button" onclick="applyCustomInterval()" class="btn">Terapkan interval</button>
       </div>
+      <div id="interval_alert" class="alert" style="margin-top:4px;"></div>
     </div>
   </div>
 
@@ -473,12 +490,22 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
   <p class="timestamp" id="ts">Update terakhir: -</p>
 
   <script>
+    let relayIntervalEditing = false;
+
     function showLoading(text = 'Memproses...') {
       document.getElementById('loading_text').textContent = text;
       document.getElementById('loading').classList.add('active');
     }
     function hideLoading() {
       document.getElementById('loading').classList.remove('active');
+    }
+
+    function formatIntervalMs(ms) {
+      if (ms >= 60000) {
+        const m = ms / 60000;
+        return (Math.abs(m - Math.round(m)) < 1e-6 ? Math.round(m) : m.toFixed(1)) + ' menit';
+      }
+      return (ms / 1000) + ' detik';
     }
 
     function fetchData() {
@@ -503,9 +530,9 @@ const char HTML_PAGE[] PROGMEM = R"rawliteral(
       document.getElementById('avg_hum').textContent = d.avg_hum + ' %';
 
       const ms = d.relay_interval_ms;
-      document.getElementById('relay_interval').textContent = ms >= 60000
-        ? (ms/60000).toFixed(1) + ' menit'
-        : (ms/1000) + ' detik';
+      document.getElementById('relay_interval').textContent = formatIntervalMs(ms);
+      if (!relayIntervalEditing)
+        document.getElementById('relay_interval_input').value = Math.round(ms / 1000);
 
       fetchLogInfo();   // ← DI SINI yang benar ✅
     })
@@ -582,20 +609,43 @@ function fetchLogInfo() {
         });
     }
 
+    function showIntervalAlert(ok, text) {
+      const el = document.getElementById('interval_alert');
+      el.style.display = 'block';
+      el.className = 'alert ' + (ok ? 'success' : 'error');
+      el.textContent = text;
+      setTimeout(() => { el.style.display = 'none'; }, 3500);
+    }
+
+    function applyCustomInterval() {
+      const raw = document.getElementById('relay_interval_input').value.trim();
+      const sec = parseFloat(raw.replace(',', '.'));
+      if (isNaN(sec) || sec < 5) {
+        showIntervalAlert(false, '❌ Minimal 5 detik.');
+        return;
+      }
+      if (sec > 86400) {
+        showIntervalAlert(false, '❌ Maksimal 86400 detik (1 hari).');
+        return;
+      }
+      setInterval_ms(Math.round(sec * 1000));
+    }
+
     function setInterval_ms(ms) {
       showLoading('Mengubah interval...');
       fetch('/setinterval?ms=' + ms)
         .then(r => r.json())
         .then(d => {
           hideLoading();
-          const alert = document.getElementById('alert');
-          alert.className = 'alert success';
-          alert.textContent = '✅ Interval diubah ke ' + (ms >= 60000
-            ? (ms/60000).toFixed(1) + ' menit'
-            : (ms/1000) + ' detik');
-          setTimeout(() => alert.style.display = 'none', 3000);
+          const applied = d.interval_ms;
+          document.getElementById('relay_interval_input').value = Math.round(applied / 1000);
+          document.getElementById('relay_interval').textContent = formatIntervalMs(applied);
+          showIntervalAlert(true, '✅ Interval: ' + formatIntervalMs(applied));
         })
-        .catch(() => { hideLoading(); });
+        .catch(() => {
+          hideLoading();
+          showIntervalAlert(false, '❌ Gagal mengubah interval.');
+        });
     }
 
     function manualValve(action) {
@@ -678,7 +728,12 @@ void setupWebServer() {
 
     server.on("/setinterval", HTTP_GET, []() {
         if (server.hasArg("ms")) {
-            RELAY_CHECK_MS = server.arg("ms").toInt();
+            long v = server.arg("ms").toInt();
+            const long kMinMs = 5000L;
+            const long kMaxMs = 86400000L;  // 1 hari
+            if (v < kMinMs) v = kMinMs;
+            if (v > kMaxMs) v = kMaxMs;
+            RELAY_CHECK_MS = (unsigned long)v;
             Serial.printf("[INTERVAL] Diubah → %lu ms\n", RELAY_CHECK_MS);
         }
         JsonDocument doc;
